@@ -1654,6 +1654,19 @@ async function pressAt(tabId, x, y, { modifiers = 0, button = 'left', double = f
   if (double) await click(2);
 }
 
+/**
+ * Turns the wheel at a point, as a hand would. With Control held it is the event a trackpad pinch
+ * sends, which canvas apps (Figma, Miro, a map) zoom around the pointer for. A Control turn never
+ * scrolls, so on Windows it gets no script-scroll fallback.
+ */
+async function turnWheelAt(tabId, { x, y }, deltaX, deltaY, { modifiers = 0 } = {}) {
+  if (await windows.isWindows) await windows.turnWheel(send, tabId, { x, y }, deltaX, deltaY, { extra: modifiers ? { modifiers } : {}, scrollIfStill: !modifiers });
+  else await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX, deltaY, ...(modifiers ? { modifiers } : {}) });
+}
+
+/** How far one browser_scroll zoom turns the wheel: a mouse notch, in the direction that zooms in. */
+const ZOOM_WHEEL = 120;
+
 /** What the page holds, in a few characters: it changes when something shows up or goes away. */
 const PAGE_LOOK = `document.getElementsByTagName('*').length + ':' + (document.body?.innerText.length ?? 0)`;
 
@@ -1775,8 +1788,8 @@ async function scrollAreaOf(tabId, backendNodeId, view) {
 }
 
 /**
- * Presses on one point and lets go on an element, moving in small steps, the way a hand drags.
- * Pages read this three ways, and all three work from here:
+ * Presses on one point and lets go on an element or another point, moving in small steps, the way a
+ * hand drags. Pages read this three ways, and all three work from here:
  *  - mouse events (mousedown, mousemove with the button held, mouseup), as sortable lists built
  *    on SortableJS's fallback mode or a drag handle do;
  *  - the browser's own HTML5 drag and drop (draggable=true, dragstart, dragover, drop). Chrome
@@ -1786,6 +1799,7 @@ async function scrollAreaOf(tabId, backendNodeId, view) {
  * The button is held still for a moment first, as lists that want a press delay (dnd-kit's) need.
  * If the element is out of sight, the page is scrolled with the wheel while the item is held, as
  * a hand would, until it shows. onGlide hears where the last stretch of the drag is headed.
+ * destination is the backend node id of the element to drop on, or an { x, y } point.
  */
 async function dragFrom(tabId, from, destination, { paceMs = 16, holdMs = 300, onGlide } = {}) {
   const STEPS = 12;
@@ -1808,14 +1822,20 @@ async function dragFrom(tabId, from, destination, { paceMs = 16, holdMs = 300, o
     }
   };
   try {
-    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: destination, objectGroup: group });
-    /** The destination now: its centre and whether it shows there (see LOOK_AT). */
-    const look = () =>
-      send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: LOOK_AT, returnByValue: true }).then(
-        (reply) => reply.result.value,
-        () => null,
-      );
-    if (!(await look())) throw new Error('The element to drop on is not visible on the page. Take a new browser_snapshot.');
+    let look;
+    if (destination && typeof destination === 'object') {
+      // A point on screen, already checked against the window: it shows wherever it is.
+      look = async () => ({ ...destination, shows: true });
+    } else {
+      const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: destination, objectGroup: group });
+      /** The destination now: its centre and whether it shows there (see LOOK_AT). */
+      look = () =>
+        send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: LOOK_AT, returnByValue: true }).then(
+          (reply) => reply.result.value,
+          () => null,
+        );
+      if (!(await look())) throw new Error('The element to drop on is not visible on the page. Take a new browser_snapshot.');
+    }
     await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', ...last });
     await send(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...last, button: 'left', buttons: 1, clickCount: 1 }).catch((error) => {
       if (!(error instanceof Interrupted)) throw error;
@@ -2160,6 +2180,26 @@ async function elementCenter(tabId, backendNodeId) {
   return { x: (quad[0] + quad[2] + quad[4] + quad[6]) / 4, y: (quad[1] + quad[3] + quad[5] + quad[7]) / 4 };
 }
 
+/** The window in CSS pixels: its size, device pixel ratio and scroll. The click tools' x and y, and
+ * the pixels of a browser_screenshot of the visible area, are all measured in these. */
+async function viewportLook(tabId) {
+  const { result } = await send(tabId, 'Runtime.evaluate', {
+    expression: '({ width: innerWidth, height: innerHeight, dpr: devicePixelRatio, scrollX, scrollY })',
+    returnByValue: true,
+  });
+  return result.value ?? { width: 0, height: 0, dpr: 1, scrollX: 0, scrollY: 0 };
+}
+
+/** A point in viewport CSS pixels, checked against the window before anything is clicked there. */
+async function viewportPoint(tabId, x, y, what) {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error(`Give both x and y for the ${what}, in viewport pixels as browser_screenshot shows them.`);
+  const { width, height } = await viewportLook(tabId);
+  if (x < 0 || y < 0 || x >= width || y >= height) {
+    throw new Error(`That ${what} is outside the page: the viewport is ${width}×${height} px, so x goes from 0 to ${width - 1} and y from 0 to ${height - 1}.`);
+  }
+  return { x, y };
+}
+
 const KEYS = {
   Enter: { code: 'Enter', keyCode: 13, text: '\r' },
   Tab: { code: 'Tab', keyCode: 9 },
@@ -2249,14 +2289,51 @@ const PAGE_TIMING = `(() => {
   };
 })()`;
 
+const CANVAS_HINT = "This page draws on a canvas, so the outline can't show it. Use browser_screenshot and click, drag or zoom by x/y.";
+/** How long the canvas look may take: one cheap call, skipped when the page is busy. */
+const CANVAS_LOOK_MS = 1_000;
+
+/** Runs in the page: the share of the window a <canvas> covers, and whether anything but the page
+ * itself is painted at its centre. */
+const CANVAS_LOOK = `(() => {
+  const area = innerWidth * innerHeight || 1;
+  let canvas = 0;
+  for (const element of document.querySelectorAll('canvas')) {
+    const box = element.getBoundingClientRect();
+    if (!box.width || !box.height) continue;
+    const shown = Math.max(0, Math.min(box.right, innerWidth) - Math.max(box.left, 0)) * Math.max(0, Math.min(box.bottom, innerHeight) - Math.max(box.top, 0));
+    canvas = Math.max(canvas, shown / area);
+  }
+  const painted = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+  return { canvas, painted: Boolean(painted && painted !== document.body && painted !== document.documentElement) };
+})()`;
+
+async function canvasLook(tabId) {
+  try {
+    const { result } = await sendNow(tabId, 'Runtime.evaluate', { expression: CANVAS_LOOK, returnByValue: true }, CANVAS_LOOK_MS);
+    return result.value ?? { canvas: 0, painted: false };
+  } catch {
+    return { canvas: 0, painted: false };
+  }
+}
+
+/**
+ * The outline a page gets, plus a line for a page that draws itself on a canvas (Figma, FigJam, a
+ * map, a virtualised grid), which the accessibility tree barely describes. A page whose canvas
+ * covers most of the window counts as drawn: its picture is the content, not an empty app.
+ */
 async function takeSnapshot(tabId, narrow = {}) {
   const page = loads.get(tabId);
   const loaderId = page?.loaderId;
   const { nodes } = await send(tabId, 'Accessibility.getFullAXTree');
   const { outline, drawn } = renderSnapshot(nodes, await pointerElements(tabId), narrow);
+  const look = await canvasLook(tabId);
+  // A narrowed outline is short by design, so only a whole page's short outline says the tree is thin.
+  const thin = !narrow.find && !narrow.interactiveOnly && outline.split('\n').filter((line) => line.trim()).length <= 2;
+  const hint = look.canvas >= 0.5 || (thin && look.painted) ? `\n\n${CANVAS_HINT}` : '';
   // Reading takes a round trip or two: if the page changed meanwhile, these refs are another document's.
   if (page && loads.get(tabId) === page && page.loaderId === loaderId) rememberRefs(tabId, loaderId, outline);
-  return { outline, drawn };
+  return { outline: `${outline}${hint}`, drawn: drawn || look.canvas >= 0.5 };
 }
 
 /** How long a page that has loaded but drawn nothing gets to draw before it is said to show nothing. */
@@ -2354,25 +2431,27 @@ const handlers = {
     return { ...(await describe(tabId)), snapshot: page.outline, narrowed: Boolean(narrow.find || narrow.interactiveOnly) };
   },
 
-  async click(sessionId, _label, { tabId, ref, text, debugCursor, button = 'left', double = false }) {
+  async click(sessionId, _label, { tabId, ref, text, x, y, debugCursor, button = 'left', double = false }) {
     await ownedTab(sessionId, tabId);
     if (button !== 'left' && button !== 'right') throw new Error('button must be left or right.');
+    if ((x !== undefined || y !== undefined) && (ref || text)) throw new Error('Give either a ref or text, or x and y, not both.');
+    const point = x !== undefined || y !== undefined ? await viewportPoint(tabId, x, y, 'click point') : null;
     // Choosing a dropdown option and following a link into a new tab are things only a plain click does.
     const plain = button === 'left' && !double;
     const notes = [];
-    const backendNodeId = await targetElement(tabId, { ref, text }, 'clicked', notes);
+    const backendNodeId = point ? null : await targetElement(tabId, { ref, text }, 'clicked', notes);
     const noted = (result) => (notes.length ? { ...result, notes } : result);
-    const { node } = await send(tabId, 'DOM.describeNode', { backendNodeId }).catch(() => ({ node: {} }));
+    const { node } = backendNodeId ? await send(tabId, 'DOM.describeNode', { backendNodeId }).catch(() => ({ node: {} })) : { node: {} };
     if (plain && node.nodeName === 'OPTION') {
       await cursorOnto(tabId, sessionId, await dropdownOf(tabId, backendNodeId), { click: true });
       const chose = await chooseOption(tabId, backendNodeId);
       if (chose !== null) return noted({ ...(await describe(tabId)), navigated: false, chose, opened: await takeOpened(tabId) });
     }
-    const { x, y } = await elementCenter(tabId, backendNodeId);
-    await showCursor(tabId, sessionId, x, y, { click: true, animate: debugCursor || undefined });
+    const at = point ?? (await elementCenter(tabId, backendNodeId));
+    await showCursor(tabId, sessionId, at.x, at.y, { click: true, animate: debugCursor || undefined });
     // A link into a new tab gets opened by Tabhand, in the background. Clicking it would have
     // Chrome bring its window to the front, even from a background tab, over whatever the user is in.
-    const link = plain ? await newTabLink(tabId, backendNodeId) : null;
+    const link = plain && backendNodeId ? await newTabLink(tabId, backendNodeId) : null;
     if (link && /^https?:/i.test(link)) {
       const { windowId, index } = await chrome.tabs.get(tabId);
       expectedOpens.push({ openerTabId: tabId, url: link, at: Date.now() });
@@ -2384,44 +2463,50 @@ const handlers = {
     if (link) expectedOpens.push({ openerTabId: tabId, url: link, at: Date.now() });
     const modifiers = link ? await backgroundTabModifier : 0;
     const settle = watchNavigation(tabId);
-    await pressAt(tabId, x, y, { modifiers, button, double });
+    await pressAt(tabId, at.x, at.y, { modifiers, button, double });
     const navigated = await settle();
     return noted({ ...(await describe(tabId)), navigated, opened: await takeOpened(tabId) });
   },
 
-  // Moves the pointer onto an element and leaves it there, for controls that only show while the
-  // pointer is over something (a delete button on an image). Returns a fresh snapshot to find them in.
-  async hover(sessionId, _label, { tabId, ref, text }) {
+  // Moves the pointer onto an element or point and leaves it there, for controls that only show
+  // while the pointer is over something (a delete button on an image). Returns a fresh snapshot.
+  async hover(sessionId, _label, { tabId, ref, text, x, y }) {
     await ownedTab(sessionId, tabId);
-    if ((ref === undefined || ref === null || ref === '') && !text) throw new Error('Give the ref of the element to hover, from browser_snapshot, or its text.');
+    if ((x !== undefined || y !== undefined) && (ref || text)) throw new Error('Give either a ref or text, or x and y, not both.');
+    const point = x !== undefined || y !== undefined ? await viewportPoint(tabId, x, y, 'hover point') : null;
+    if (!point && (ref === undefined || ref === null || ref === '') && !text) throw new Error('Give the ref of the element to hover, from browser_snapshot, its text, or x and y.');
     const notes = [];
-    const backendNodeId = await targetElement(tabId, { ref, text }, 'hovered', notes);
-    const { x, y } = await elementCenter(tabId, backendNodeId);
-    await showCursor(tabId, sessionId, x, y);
+    const backendNodeId = point ? null : await targetElement(tabId, { ref, text }, 'hovered', notes);
+    const at = point ?? (await elementCenter(tabId, backendNodeId));
+    await showCursor(tabId, sessionId, at.x, at.y);
     // A short approach, so pages that wait for the pointer to travel in (menus that look at the
     // mouse's direction, mouseenter after a mousemove) see it arrive rather than appear.
-    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: x - 3, y: y - 3 });
-    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x - 3, y: at.y - 3 });
+    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: at.x, y: at.y });
     // Hover menus often fade in, or wait a beat before opening, and cards (a link preview, a user's
     // profile) ask a server for their contents first.
     await settledAfterHover(tabId);
     return { ...(await describe(tabId)), snapshot: (await takeSnapshot(tabId)).outline, ...(notes.length ? { notes } : {}) };
   },
 
-  // Presses on one element and lets go on another. See dragFrom for what pages see.
-  async drag(sessionId, _label, { tabId, fromRef, fromText, toRef, toText }) {
+  // Presses on one element or point and lets go on another. See dragFrom for what pages see.
+  async drag(sessionId, _label, { tabId, fromRef, fromText, toRef, toText, x, y, toX, toY }) {
     await ownedTab(sessionId, tabId);
     const missing = (ref, text) => (ref === undefined || ref === null || ref === '') && !text;
-    if (missing(fromRef, fromText)) throw new Error('Give the ref of the element to drag, from browser_snapshot, or its text.');
-    if (missing(toRef, toText)) throw new Error('Give the ref of the element to drop it on, from browser_snapshot, or its text.');
+    if ((x !== undefined || y !== undefined) && (fromRef || fromText)) throw new Error('Give either the ref of the element to drag (or its text), or x and y, not both.');
+    if ((toX !== undefined || toY !== undefined) && (toRef || toText)) throw new Error('Give either the ref of the element to drop on (or its text), or toX and toY, not both.');
+    const start = x !== undefined || y !== undefined ? await viewportPoint(tabId, x, y, "drag's start point") : null;
+    const end = toX !== undefined || toY !== undefined ? await viewportPoint(tabId, toX, toY, "drag's drop point") : null;
+    if (!start && missing(fromRef, fromText)) throw new Error('Give the ref of the element to drag, from browser_snapshot, its text, or x and y.');
+    if (!end && missing(toRef, toText)) throw new Error('Give the ref of the element to drop it on, from browser_snapshot, its text, or toX and toY.');
     const notes = [];
-    const source = await targetElement(tabId, { ref: fromRef, text: fromText }, 'dragged', notes);
-    const destination = await targetElement(tabId, { ref: toRef, text: toText }, 'dropped on', notes);
-    const sourceName = await nameOf(tabId, source, fromText);
-    const destinationName = await nameOf(tabId, destination, toText);
+    const source = start ? null : await targetElement(tabId, { ref: fromRef, text: fromText }, 'dragged', notes);
+    const destination = end ?? (await targetElement(tabId, { ref: toRef, text: toText }, 'dropped on', notes));
+    const sourceName = start ? null : await nameOf(tabId, source, fromText);
+    const destinationName = end ? null : await nameOf(tabId, destination, toText);
     // Only the source is scrolled to: the destination, if out of sight, is scrolled to while the item is held.
-    const from = await elementCenter(tabId, source);
-    const before = await placeOf(tabId, source);
+    const from = start ?? (await elementCenter(tabId, source));
+    const before = source ? await placeOf(tabId, source) : null;
     const watching = await watched(tabId);
     await showCursor(tabId, sessionId, from.x, from.y, { click: true });
     // While the user watches, the cursor glides over as the item is dragged.
@@ -2434,18 +2519,26 @@ const handlers = {
     await glide;
     const navigated = await settle();
     if (!reached) notes.push('Could not scroll the drop target into view while dragging, so the item was let go as near as it could get.');
+    const quoted = (name) => (name ? `"${name}"` : 'the element');
+    let said = start
+      ? end
+        ? `Dragged from (${x}, ${y}) to (${toX}, ${toY}).`
+        : `Dragged from (${x}, ${y}) onto ${quoted(destinationName)}.`
+      : end
+        ? `Dragged ${quoted(sourceName)} onto (${toX}, ${toY}).`
+        : `Dragged ${quoted(sourceName)} onto ${quoted(destinationName)}.`;
     // Tell the agent what changed, if the page shows it: where the dragged element ended up. Pages
     // that keep their lists in state redraw a moment after the button is let go.
-    let after = await placeOf(tabId, source);
-    for (let wait = 0; wait < 5 && before && after?.connected && after.index === before.index && after.count === before.count; wait++) {
-      await sleep(100);
-      after = await placeOf(tabId, source);
+    if (source) {
+      let after = await placeOf(tabId, source);
+      for (let wait = 0; wait < 5 && before && after?.connected && after.index === before.index && after.count === before.count; wait++) {
+        await sleep(100);
+        after = await placeOf(tabId, source);
+      }
+      if (!after?.connected) said += ' The page redrew the area; take a new snapshot to see the result.';
+      else if (before && (after.index !== before.index || after.count !== before.count)) said += ` It moved from position ${before.index + 1} of ${before.count} to ${after.index + 1} of ${after.count} among its siblings.`;
+      else said += ' It is in the same place among its siblings; take a new snapshot to see whether the page changed.';
     }
-    const quoted = (name) => (name ? `"${name}"` : 'the element');
-    let said = `Dragged ${quoted(sourceName)} onto ${quoted(destinationName)}.`;
-    if (!after?.connected) said += ' The page redrew the area; take a new snapshot to see the result.';
-    else if (before && (after.index !== before.index || after.count !== before.count)) said += ` It moved from position ${before.index + 1} of ${before.count} to ${after.index + 1} of ${after.count} among its siblings.`;
-    else said += ' It is in the same place among its siblings; take a new snapshot to see whether the page changed.';
     return { ...(await describe(tabId)), navigated, dragged: said, nativeDrag: native, opened: await takeOpened(tabId), ...(notes.length ? { notes } : {}) };
   },
 
@@ -2553,20 +2646,26 @@ const handlers = {
     return { ...(await describe(tabId)), navigated, opened: await takeOpened(tabId) };
   },
 
-  async scroll(sessionId, _label, { tabId, direction = 'down', amount = 600 }) {
+  async scroll(sessionId, _label, { tabId, direction = 'down', amount = 600, zoom, x, y }) {
     await ownedTab(sessionId, tabId);
+    if (zoom !== undefined) {
+      if (zoom !== 'in' && zoom !== 'out') throw new Error('zoom must be in or out.');
+      let at;
+      if (x !== undefined || y !== undefined) at = await viewportPoint(tabId, x, y, 'zoom point');
+      else {
+        const { width, height } = await viewportLook(tabId);
+        at = { x: width / 2, y: height / 2 };
+      }
+      // A trackpad pinch reaches the page as a wheel turn with Control held, which canvas apps
+      // (Figma, FigJam, Miro, a map) zoom around the pointer for.
+      await turnWheelAt(tabId, at, 0, zoom === 'in' ? -ZOOM_WHEEL : ZOOM_WHEEL, { modifiers: 2 });
+      await sleep(250);
+      return { ...(await describe(tabId)), zoom, at };
+    }
     const { cssVisualViewport } = await send(tabId, 'Page.getLayoutMetrics');
-    const x = cssVisualViewport.clientWidth / 2;
-    const y = cssVisualViewport.clientHeight / 2;
+    const at = { x: cssVisualViewport.clientWidth / 2, y: cssVisualViewport.clientHeight / 2 };
     const delta = Math.max(1, Math.min(Number(amount) || 600, 10_000));
-    if (await windows.isWindows) await windows.turnWheel(send, tabId, { x, y }, 0, direction === 'up' ? -delta : delta);
-    else await send(tabId, 'Input.dispatchMouseEvent', {
-      type: 'mouseWheel',
-      x,
-      y,
-      deltaX: 0,
-      deltaY: direction === 'up' ? -delta : delta,
-    });
+    await turnWheelAt(tabId, at, 0, direction === 'up' ? -delta : delta);
     await new Promise((resolve) => setTimeout(resolve, 250));
     const scrolled = await send(tabId, 'Runtime.evaluate', {
       expression: '({ y: Math.round(scrollY), max: Math.round(document.documentElement.scrollHeight - innerHeight) })',
@@ -2578,21 +2677,26 @@ const handlers = {
   async screenshot(sessionId, _label, { tabId, fullPage, keepCursor }) {
     await ownedTab(sessionId, tabId);
     const params = { format: 'jpeg', quality: 80 };
+    let width;
+    let height;
     if (fullPage) {
       const { cssContentSize } = await send(tabId, 'Page.getLayoutMetrics');
+      width = Math.ceil(cssContentSize.width);
+      height = Math.min(Math.ceil(cssContentSize.height), 8000);
       params.captureBeyondViewport = true;
-      params.clip = {
-        x: 0,
-        y: 0,
-        width: Math.ceil(cssContentSize.width),
-        height: Math.min(Math.ceil(cssContentSize.height), 8000),
-        scale: 1,
-      };
+      params.clip = { x: 0, y: 0, width, height, scale: 1 };
+    } else {
+      // One image pixel per CSS pixel of the visible area, so a point in the image is the point
+      // browser_click, browser_hover, browser_drag and browser_scroll take as x and y.
+      const { width: cssWidth, height: cssHeight, dpr, scrollX, scrollY } = await viewportLook(tabId);
+      width = Math.round(cssWidth);
+      height = Math.round(cssHeight);
+      params.clip = { x: scrollX, y: scrollY, width, height, scale: 1 / (dpr || 1) };
     }
     if (!keepCursor) await setCursorHidden(tabId, true);
     try {
       const { data } = (await windows.isWindows) ? await windows.captureScreenshot(send, tabId, params) : await send(tabId, 'Page.captureScreenshot', params);
-      return { ...(await describe(tabId)), mimeType: 'image/jpeg', data };
+      return { ...(await describe(tabId)), mimeType: 'image/jpeg', data, width, height, viewport: !fullPage };
     } finally {
       if (!keepCursor) await setCursorHidden(tabId, false);
     }

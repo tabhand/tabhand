@@ -60,7 +60,7 @@ How it works:
 - browser_open_tab opens a tab in your own tab group; you can only reach tabs you opened and tabs those pages open.
 - browser_snapshot reads the page and labels what you can act on with refs like e12; browser_click, browser_type, browser_hover and browser_drag take those refs. A ref only works on the page it came from, so take a new snapshot after the page changes. On long pages, pass find to read just the part you need, or interactiveOnly for only what you can act on. If something you can see has no ref, browser_click, browser_hover and browser_drag can take its text instead.
 - Controls that only appear while the pointer is over something: browser_hover it, and the snapshot it returns shows them. To reorder or move things, browser_drag one onto another.
-- Prefer snapshots for reading; use browser_screenshot to check visuals.
+- Prefer snapshots for reading; use browser_screenshot for visuals. On canvas apps (Figma, maps), click, drag or zoom by x/y.
 - If a page may be showing stale data (it changed elsewhere, through an API, a database or another session), browser_reload it.
 - Close your tabs with browser_close_tab when you're done.
 - The user may have Tabhand in several Chrome profiles (say, work and personal), each signed in to different accounts. When they mention one, or a tool says Tabhand is paused, call browser_list_profiles, then pass the profile to browser_open_tab. If it's unclear which profile they mean, ask them.
@@ -212,7 +212,7 @@ export async function runMcpServer({ label, theme } = {}) {
 
   tool(
     'browser_click',
-    'Click an element by its ref from browser_snapshot, or else by the text it shows. Left click by default: pass button "right" for a context menu, or double for a double-click. Waits for any page load the click starts. Links and popups that open a new tab stay in the background, join this session, and are listed in the result. Clicking an option of a dropdown chooses it.',
+    'Click an element by its ref from browser_snapshot, or else by the text it shows. Or click a point: pass x and y from a browser_screenshot, for a canvas app (FigJam, a map) that has no outline. Left click by default: pass button "right" for a context menu, or double for a double-click. Waits for any page load the click starts. Links and popups that open a new tab stay in the background, join this session, and are listed in the result. Clicking an option of a dropdown chooses it.',
     {
       tabId,
       ref: z.string().optional().describe('Element ref from browser_snapshot, e.g. e123.'),
@@ -220,11 +220,13 @@ export async function runMcpServer({ label, theme } = {}) {
         .string()
         .optional()
         .describe("Instead of a ref: the visible text of the element to click, for something the snapshot gives no ref but you can see in a screenshot."),
+      x: z.number().optional().describe('Instead of a ref or text: the point to click, x in viewport pixels from browser_screenshot.'),
+      y: z.number().optional().describe('Instead of a ref or text: the point to click, y in viewport pixels from browser_screenshot.'),
       button: z.enum(['left', 'right']).optional().describe('Mouse button, left by default. Right opens the context menu.'),
       double: z.boolean().optional().describe('Click twice, so the page gets a double-click.'),
     },
     async (args) => {
-      if (!args.ref && !args.text) throw new Error('Give the ref of the element to click, from browser_snapshot, or its text.');
+      if (args.x === undefined && args.y === undefined && !args.ref && !args.text) throw new Error('Give the ref of the element to click, from browser_snapshot, its text, or x and y.');
       const result = await call('click', args);
       return text(tabLine(result) + navigatedNote(result));
     },
@@ -232,14 +234,16 @@ export async function runMcpServer({ label, theme } = {}) {
 
   tool(
     'browser_hover',
-    "Move the pointer over an element and leave it there, to reveal controls that only show on hover (a delete button on an image, a menu that opens under the pointer). Pass its ref from browser_snapshot, or else the text it shows. Waits a moment for what the hover brings up, then returns a fresh snapshot, so what appeared has refs you can click. If a card or menu is still loading, take another browser_snapshot.",
+    "Move the pointer over an element and leave it there, to reveal controls that only show on hover (a delete button on an image, a menu that opens under the pointer). Pass its ref from browser_snapshot, or else the text it shows, or the point as x and y. Waits a moment for what the hover brings up, then returns a fresh snapshot, so what appeared has refs you can click. If a card or menu is still loading, take another browser_snapshot.",
     {
       tabId,
       ref: z.string().optional().describe('Element ref from browser_snapshot, e.g. e123.'),
       text: z.string().optional().describe('Instead of a ref: the visible text of the element to hover.'),
+      x: z.number().optional().describe('Instead of a ref or text: the point to hover, x in viewport pixels from browser_screenshot.'),
+      y: z.number().optional().describe('Instead of a ref or text: the point to hover, y in viewport pixels from browser_screenshot.'),
     },
     async (args) => {
-      if (!args.ref && !args.text) throw new Error('Give the ref of the element to hover, from browser_snapshot, or its text.');
+      if (args.x === undefined && args.y === undefined && !args.ref && !args.text) throw new Error('Give the ref of the element to hover, from browser_snapshot, its text, or x and y.');
       const result = await call('hover', args);
       return text(`${tabLine(result)}${navigatedNote(result)}\n\n${result.snapshot}`);
     },
@@ -247,17 +251,21 @@ export async function runMcpServer({ label, theme } = {}) {
 
   tool(
     'browser_drag',
-    "Drag one element onto another: press on the first, move to the second in small steps, and let go. For reordering lists and boards, moving cards between columns, and the like. Works with the browser's own drag and drop and with pages that follow the mouse themselves, and scrolls while holding the item if the drop target is out of sight. Name each end by its ref from browser_snapshot, or else by the text it shows. Says what moved where when the page shows it; take a new snapshot to check the result.",
+    "Drag one element onto another: press on the first, move to the second in small steps, and let go. For reordering lists and boards, moving cards between columns, and the like. Works with the browser's own drag and drop and with pages that follow the mouse themselves, and scrolls while holding the item if the drop target is out of sight. Name each end by its ref from browser_snapshot, or else by the text it shows, or by a point: x and y for the start, toX and toY for the drop. Says what moved where when the page shows it; take a new snapshot to check the result.",
     {
       tabId,
       fromRef: z.string().optional().describe('Ref of the element to drag, from browser_snapshot, e.g. e123.'),
       fromText: z.string().optional().describe('Instead of fromRef: the visible text of the element to drag.'),
+      x: z.number().optional().describe("Instead of fromRef or fromText: the point to start the drag, x in viewport pixels from browser_screenshot."),
+      y: z.number().optional().describe("Instead of fromRef or fromText: the point to start the drag, y in viewport pixels from browser_screenshot."),
       toRef: z.string().optional().describe('Ref of the element to drop it on, from browser_snapshot.'),
       toText: z.string().optional().describe('Instead of toRef: the visible text of the element to drop it on.'),
+      toX: z.number().optional().describe('Instead of toRef or toText: the point to drop on, x in viewport pixels from browser_screenshot.'),
+      toY: z.number().optional().describe('Instead of toRef or toText: the point to drop on, y in viewport pixels from browser_screenshot.'),
     },
     async (args) => {
-      if (!args.fromRef && !args.fromText) throw new Error('Give the ref of the element to drag, from browser_snapshot, or its text.');
-      if (!args.toRef && !args.toText) throw new Error('Give the ref of the element to drop it on, from browser_snapshot, or its text.');
+      if (args.x === undefined && args.y === undefined && !args.fromRef && !args.fromText) throw new Error('Give the ref of the element to drag, from browser_snapshot, its text, or x and y.');
+      if (args.toX === undefined && args.toY === undefined && !args.toRef && !args.toText) throw new Error('Give the ref of the element to drop it on, from browser_snapshot, its text, or toX and toY.');
       const result = await call('drag', args);
       return text(`${result.dragged}\n${tabLine(result)}${navigatedNote(result)}`);
     },
@@ -305,25 +313,34 @@ export async function runMcpServer({ label, theme } = {}) {
 
   tool(
     'browser_scroll',
-    'Scroll the page up or down, e.g. to load more content or bring something into view for a screenshot.',
+    'Scroll the page up or down, e.g. to load more content or bring something into view for a screenshot. With zoom "in" or "out", turns the wheel with Control at x and y, as a trackpad pinch does, which zooms a canvas app (FigJam, Figma, Miro, a map) around that point. Chrome\'s own page zoom is not changed.',
     {
       tabId,
       direction: z.enum(['up', 'down']).optional().describe('Defaults to down.'),
       amount: z.number().optional().describe('Pixels to scroll. Defaults to 600.'),
+      zoom: z.enum(['in', 'out']).optional().describe('Instead of scrolling: zoom the page around x and y. For canvas apps.'),
+      x: z.number().optional().describe('For zoom: the point to zoom around, x in viewport pixels from browser_screenshot. Defaults to the centre.'),
+      y: z.number().optional().describe('For zoom: the point to zoom around, y in viewport pixels from browser_screenshot. Defaults to the centre.'),
     },
     async (args) => {
       const result = await call('scroll', args);
+      if (result.zoom) return text(`${tabLine(result)}\nZoomed ${result.zoom} around (${result.at.x}, ${result.at.y}).`);
       return text(`${tabLine(result)}\nScroll position ${result.scroll?.y ?? '?'} of ${result.scroll?.max ?? '?'} px.`);
     },
   );
 
   tool(
     'browser_screenshot',
-    'Take a screenshot of one of this session\'s tabs, even though it is in the background. Prefer browser_snapshot for reading text; use screenshots to check layout and visuals.',
+    'Take a screenshot of one of this session\'s tabs, even though it is in the background. Prefer browser_snapshot for reading text; use screenshots to check layout and visuals, and for a canvas app (FigJam, a map) to find the x and y that browser_click, browser_hover, browser_drag and browser_scroll take.',
     { tabId, fullPage: z.boolean().optional().describe('Capture the whole page instead of the visible area (capped at 8000 px tall).') },
     async (args) => {
       const result = await call('screenshot', args);
-      return { content: [{ type: 'image', data: result.data, mimeType: result.mimeType }, { type: 'text', text: tabLine(result) }] };
+      const where = args.fullPage
+        ? 'This is the whole page, so points in it are page coordinates, not the viewport x/y that browser_click, browser_hover, browser_drag and browser_scroll take.'
+        : result.viewport
+          ? `${result.width}×${result.height} px; x/y in this image are what browser_click, browser_hover, browser_drag and browser_scroll take.`
+          : newerExtension('A screenshot whose x and y match the click tools');
+      return { content: [{ type: 'image', data: result.data, mimeType: result.mimeType }, { type: 'text', text: `${tabLine(result)}\n${where}` }] };
     },
     { readOnlyHint: true },
   );

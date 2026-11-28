@@ -73,16 +73,17 @@ const SCROLL_AT = `(x, y, dx, dy) => {
 /**
  * Turns the mouse wheel at a point, as a hand would, so pages that listen for the wheel see it,
  * waiting at most a second for Chrome. When nothing scrolled, scrolls what's under the point with
- * script instead (see SCROLL_AT).
+ * script instead (see SCROLL_AT). scrollIfStill: false for a turn that isn't scrolling (a Control
+ * wheel zoom, say), which must not fall back to scrolling the page.
  * @param {(tabId: number, method: string, params?: object) => Promise<any>} send background.js's send
  */
-export async function turnWheel(send, tabId, { x, y }, deltaX, deltaY, { extra = {}, settleMs = 250 } = {}) {
+export async function turnWheel(send, tabId, { x, y }, deltaX, deltaY, { extra = {}, settleMs = 250, scrollIfStill = true } = {}) {
   const position = () =>
     send(tabId, 'Runtime.evaluate', { expression: `(${SCROLL_AT})(${x}, ${y}, 0, 0)`, returnByValue: true }).then(
       (reply) => reply.result?.value ?? null,
       () => null,
     );
-  const before = await position();
+  const before = scrollIfStill ? await position() : null;
   await Promise.race([send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX, deltaY, ...extra }).catch(() => {}), sleep(1000)]);
   if (before === null) return;
   await sleep(settleMs);
