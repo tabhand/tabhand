@@ -12,7 +12,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import { readMessages, writeMessage } from './native-messaging.mjs';
+import { savePdf } from './pdf.mjs';
 import { WINDOWS, dataDir, logPath, socketPath, tokenPath } from './paths.mjs';
+import { REQUEST_TIMEOUT_MS } from './timeouts.mjs';
 import { VERSION } from './version.mjs';
 import { cleanLook } from '../extension/themes.js';
 
@@ -22,7 +24,6 @@ const SESSION_GRACE_MS = Number(process.env.TABHAND_SESSION_GRACE_MS) || 30_000;
 const RECONNECT_GRACE_MS = Number(process.env.TABHAND_RECONNECT_GRACE_MS) || 10 * 60_000;
 /** What the extension answers while the user has paused Tabhand in that Chrome profile. */
 const PAUSED = /^The user paused Tabhand/;
-const REQUEST_TIMEOUT_MS = 120_000;
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
 /** Lines between hosts carry answers too (a full-page screenshot can be several MB). */
 const MAX_RELAY_BYTES = 64 * 1024 * 1024;
@@ -360,6 +361,12 @@ export async function runHost() {
   };
   onExtensionMessage = (message) => {
     if (message.type === 'opened') toBridge(bridgeLine, { type: 'relay-opened' });
+    // The page's PDF is saved here, where the user's home folder is; the bridge only needs its path.
+    if (message.type === 'print') {
+      const file = keepPrint(message);
+      if (file) toBridge(bridgeLine, { type: 'relay-print', tabId: message.tabId, path: file });
+      return;
+    }
     if (message.type !== 'response') return;
     const entry = relayed.get(message.id);
     if (!entry) return;
@@ -453,6 +460,8 @@ export async function runHost() {
   const homes = new Map();
   /** sessionId -> standing-by hosts that did work for the session, told when it ends. */
   const touched = new Map();
+  /** tabId -> the PDF a page in it asked for (see keepPrint), until the agent hears about it. */
+  const printedTabs = new Map();
   const live = (target) => Boolean(target && !target.socket.destroyed);
   /** The tab a request is about. Upload chunks name theirs as forTab, so they go where the tab is. */
   const tabOf = (params) => (Number.isInteger(params.tabId) ? params.tabId : Number.isInteger(params.forTab) ? params.forTab : null);
@@ -578,6 +587,10 @@ export async function runHost() {
     }
     if (message.type === 'relay-opened' && client.standby) {
       lastOpenedAt = Date.now();
+      return;
+    }
+    if (message.type === 'relay-print' && client.standby) {
+      if (Number.isInteger(message.tabId) && typeof message.path === 'string') notePrint(message.tabId, message.path);
       return;
     }
 
@@ -819,6 +832,38 @@ export async function runHost() {
   const tabsIn = (result) =>
     [result?.tabId, ...(result?.opened ?? []).map((t) => t?.tabId), ...(result?.tabs ?? []).map((t) => t?.tabId)].filter(Number.isInteger);
 
+  /** Remembers the PDF waiting for a tab, newest last so the cap below drops the oldest. */
+  function notePrint(tabId, file) {
+    printedTabs.delete(tabId);
+    printedTabs.set(tabId, file);
+    if (printedTabs.size > 20) printedTabs.delete(printedTabs.keys().next().value);
+  }
+
+  /** Saves the PDF a page asked to print (see pdf.mjs) and returns its path, or null. */
+  function keepPrint({ tabId, title, data }) {
+    if (!Number.isInteger(tabId)) return null;
+    try {
+      const file = savePdf({ title, data });
+      notePrint(tabId, file);
+      log('a page asked to print; saved it as a PDF');
+      return file;
+    } catch (error) {
+      log(`could not save a PDF a page asked to print: ${error?.message ?? error}`);
+      return null;
+    }
+  }
+
+  /** The PDF waiting for the tab this answer is about, if there is one. */
+  function printedFor(entry, result) {
+    for (const tabId of [tabOf(entry.params), result?.tabId, result?.closed, ...tabsIn(result)]) {
+      if (!Number.isInteger(tabId) || !printedTabs.has(tabId)) continue;
+      const file = printedTabs.get(tabId);
+      printedTabs.delete(tabId);
+      return file;
+    }
+    return null;
+  }
+
   /** A profile answered a request: this one's extension, or a standing-by host it went to. */
   function answered(id, message) {
     const entry = pending.get(id);
@@ -879,6 +924,11 @@ export async function runHost() {
     }
     // With several profiles, the agent hears which one its new tab opened in.
     if (entry.cmd === 'open_tab' && message.ok) result = { ...result, profileId: profileOf(entry.via).id, ...(usable().length > 1 ? { profile: where } : {}) };
+    // A page in this tab asked to print while the step ran: its PDF's path goes with the answer.
+    if (message.ok) {
+      const printed = printedFor(entry, result);
+      if (printed) result = { ...result, printed };
+    }
     entry.responseOpened = Boolean(message.ok && message.result?.opened?.length);
     entry.respondedAt = Date.now();
     send(entry.socket, { type: 'response', id: entry.id, ok: message.ok, result, error: message.error });
@@ -887,6 +937,7 @@ export async function runHost() {
   onExtensionMessage = (message) => {
     if (message.type === 'opened') lastOpenedAt = Date.now();
     if (message.type === 'response') answered(message.id, message);
+    if (message.type === 'print') keepPrint(message);
   };
 
   server.listen(socketPath(), () => {

@@ -3,9 +3,13 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import { socketPath, tokenPath } from './paths.mjs';
+import { AGENT_GRACE_MS, REQUEST_TIMEOUT_MS } from './timeouts.mjs';
 
 export const NOT_CONNECTED =
   'Tabhand cannot reach Chrome. Ask the user to open Chrome and check that the Tabhand extension is installed and enabled (`tabhand status` shows the setup).';
+
+/** What an agent reads when a call outlives the bridge's own answer (see the timeouts module). */
+export const NO_ANSWER = 'Chrome did not answer in time.';
 
 export const OLD_BRIDGE =
   "Tabhand's helper in Chrome is from before it knew about Chrome profiles. Ask the user to quit Chrome and open it again, which restarts it.";
@@ -50,6 +54,12 @@ export class BridgeClient {
       const socket = net.connect(socketPath());
       let buffer = '';
       let welcomed = false;
+      // A socket the kernel accepts for a bridge that never answers its hello would hold the call
+      // for good; bound it like a call, so the agent hears that Chrome isn't reachable.
+      const timer = setTimeout(() => {
+        socket.destroy();
+        reject(new Error(NOT_CONNECTED));
+      }, REQUEST_TIMEOUT_MS);
       socket.setEncoding('utf8');
       socket.once('connect', () => {
         const hello = { type: 'hello', token, sessionId: this.sessionId, label: this.label, theme: this.theme, look: this.look, profile: this.profile ?? undefined, conversation: this.conversation, parent: this.parent, cwd: this.cwd };
@@ -69,6 +79,7 @@ export class BridgeClient {
           }
           if (message.type === 'welcome') {
             welcomed = true;
+            clearTimeout(timer);
             // Bridges from 0.9 on can tell Chrome profiles apart.
             this.knowsProfiles = message.profiles === true;
             // A restarted MCP server may have taken over its earlier session's tabs.
@@ -88,8 +99,11 @@ export class BridgeClient {
       });
       socket.on('error', () => {});
       socket.on('close', () => {
+        clearTimeout(timer);
         if (!welcomed) reject(new Error(NOT_CONNECTED));
-        if (this.socket === socket) this.socket = null;
+        // Requests on a socket this client has already moved on from belong to the newer one.
+        if (this.socket !== socket) return;
+        this.socket = null;
         for (const entry of this.pending.values()) entry.reject(new Error('Lost the connection to Chrome. Try again.'));
         this.pending.clear();
       });
@@ -101,13 +115,30 @@ export class BridgeClient {
 
   /** Sends one command to the extension and resolves with its result. */
   async request(cmd, params = {}) {
+    // The host answers a call that Chrome leaves pending; this bounds the call if it can't.
+    const deadline = Date.now() + REQUEST_TIMEOUT_MS + AGENT_GRACE_MS;
     await this.connect();
     // The agent chose a profile, but this bridge can't tell profiles apart (an older helper took over):
     // new work would land in whichever profile it runs in, possibly signed in as someone else.
     if (this.profile && !this.knowsProfiles && !Number.isInteger(params.tabId) && !Number.isInteger(params.forTab)) throw new Error(OLD_BRIDGE);
     const id = this.nextId++;
+    const left = deadline - Date.now();
+    if (left <= 0) throw new Error(NO_ANSWER);
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(NO_ANSWER));
+      }, left);
+      this.pending.set(id, {
+        resolve: (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      });
       this.socket.write(JSON.stringify({ type: 'request', id, cmd, params }) + '\n');
     });
   }

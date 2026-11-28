@@ -215,6 +215,9 @@ async function onHostMessage(message) {
       Number.isInteger(params.tabId) && !['handle_dialog', 'close_tab'].includes(message.cmd)
         ? await withDialogs(message.sessionId, params.tabId, message.cmd, run)
         : await run();
+    // A print this step asked for comes back with it, so its result can name the PDF.
+    const pdf = printing.get(params.tabId);
+    if (pdf) await Promise.race([pdf, sleep(PRINT_WAIT_MS)]);
     port?.postMessage({ type: 'response', id: message.id, ok: true, result });
   } catch (error) {
     port?.postMessage({ type: 'response', id: message.id, ok: false, error: String(error?.message ?? error) });
@@ -326,6 +329,10 @@ const drops = new Map();
 const reattaches = new Map();
 /** tabId -> recent times Chrome's debugging bar closed on it, to give up on a tab that keeps losing it */
 const cancels = new Map();
+/** tabId -> when its page last stopped answering, even after a fresh attach (see send) */
+const stuckTabs = new Map();
+/** tabId -> the PDF being made for a print its page asked for, while the step waits on it */
+const printing = new Map();
 
 async function detachIdleTabs() {
   for (const tabId of attached) {
@@ -364,6 +371,8 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   }
   if (method === 'Page.javascriptDialogOpening') void onDialog(source.tabId, params);
   if (method === 'Page.javascriptDialogClosed') dialogs.delete(source.tabId);
+  // The page asked to print (see installPrint).
+  if (method === 'Runtime.consoleAPICalled' && params.type === 'debug' && params.args?.[0]?.value === PRINT_NOTICE) void printTab(source.tabId);
   // While a drag is being made (see dragFrom), Chrome hands over the drag it would start natively.
   if (method === 'Input.dragIntercepted') interceptedDrags.set(source.tabId, params.data);
   // A new page has no cursor yet: put it back where the agent left it.
@@ -619,6 +628,8 @@ async function forgetTab(tabId) {
   quietTabs.delete(tabId);
   drops.delete(tabId);
   cancels.delete(tabId);
+  stuckTabs.delete(tabId);
+  printing.delete(tabId);
   cursorPos.delete(tabId);
   badged.delete(tabId);
   forgetRefs(tabId);
@@ -634,12 +645,53 @@ async function forgetTab(tabId) {
   if (changed) await save();
 }
 
-/** Sends a debugger command, getting past other extensions' frames (see pastForeignFrames). */
-async function send(tabId, method, params = {}) {
+/**
+ * How long Chrome may take to answer one debugger call before its tab counts as not answering. A
+ * page whose script never yields, or that Chrome took for its print window, never answers: Chrome
+ * holds the command until it does. Every other page answers a call in milliseconds.
+ */
+const WATCHDOG_MS = 20_000;
+/** How long a step waits, on a tab that was stuck, to see whether it answers again. */
+const STUCK_PROBE_MS = 3_000;
+/** How long setting up a tab's debugger may take: a page that never yields holds that up too. */
+const ATTACH_MS = 5_000;
+/** A command a page never answered (see sendNow). */
+class Hung extends Error {
+  constructor() {
+    super('Chrome did not answer this call in time.');
+  }
+}
+
+/** Chrome's answer, or null once ms pass. The command stays with Chrome, which drops it with the tab. */
+function answeredWithin(work, ms) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(null), ms);
+    work.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * Sends a debugger command, getting past other extensions' frames (see pastForeignFrames). patient:
+ * the command may take as long as the page's own work does (a navigation, a big upload).
+ */
+async function send(tabId, method, params = {}, { patient = false } = {}) {
+  // A tab that stopped answering gets one short try on every step, so a page that recovered works
+  // again, and one that's still stuck costs seconds instead of the whole watchdog.
+  if (stuckTabs.has(tabId)) await probeTab(tabId);
   const dropsBefore = drops.get(tabId)?.count ?? 0;
   try {
-    return await sendNow(tabId, method, params);
+    return await sendNow(tabId, method, params, patient ? 0 : WATCHDOG_MS);
   } catch (error) {
+    if (error instanceof Hung) return retryStuck(tabId, method, params);
     // The debugger got knocked off mid-step: a password manager's menu appeared, most likely
     // because the step before focused a text field. Get back on, then send the command again if
     // it never went out or is harmless to repeat.
@@ -655,8 +707,85 @@ async function send(tabId, method, params = {}) {
   }
 }
 
-const sendNow = (tabId, method, params) =>
-  pastForeignFrames(tabId, () => chrome.debugger.sendCommand({ tabId }, method, params));
+const sendNow = async (tabId, method, params, ms = WATCHDOG_MS) => {
+  const work = pastForeignFrames(tabId, () => chrome.debugger.sendCommand({ tabId }, method, params));
+  if (!ms) return work;
+  const answer = await answeredWithin(work, ms);
+  if (answer === null) throw new Hung();
+  return answer;
+};
+
+/** Whether a tab that was stuck answers again: a cheap call on its page, within seconds. */
+async function probeTab(tabId) {
+  if (!(await answersQuickly(tabId))) throw new Stuck();
+  stuckTabs.delete(tabId);
+}
+
+/** The page's answer to a cheap call, or false once ms pass: a page that never yields doesn't answer it. */
+async function answersQuickly(tabId, ms = STUCK_PROBE_MS) {
+  try {
+    await sendNow(tabId, 'Runtime.evaluate', { expression: '1', returnByValue: true }, ms);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A step's first look at its tab: a page that never yields doesn't answer this either. The first
+ * time, a fresh attachment is tried, which also frees a debugger wedged on the page. A page whose
+ * navigation is still waiting for its server doesn't answer either: that is loading, not stuck.
+ */
+async function waitForAnswer(tabId, { loading = false } = {}) {
+  // A page waiting for the agent to answer a dialog is blocked on purpose, not stuck.
+  if (loading || dialogs.has(tabId)) return;
+  if (await answersQuickly(tabId)) {
+    // Back after being stuck, with the setup its attach couldn't finish: set it up afresh.
+    if (stuckTabs.delete(tabId) && !loads.has(tabId)) {
+      await detach(tabId, { keepCursor: true });
+      await attach(tabId);
+    }
+    return;
+  }
+  if (!stuckTabs.has(tabId)) {
+    noteIssue({ kind: 'stuck', tabId, method: 'check' });
+    await detach(tabId, { keepCursor: true });
+    await attach(tabId);
+    if (await answersQuickly(tabId)) {
+      stuckTabs.delete(tabId);
+      return;
+    }
+  }
+  stuckTabs.set(tabId, Date.now());
+  throw new Stuck();
+}
+
+/** A step whose page stopped answering: a fresh attachment gets past it, and the step runs once more. */
+async function retryStuck(tabId, method, params) {
+  noteIssue({ kind: 'stuck', tabId, method });
+  // With the cursor left where it is: talking to the page to fade it out is what hangs here.
+  await detach(tabId, { keepCursor: true });
+  await attach(tabId);
+  if (!repeatable(method, params)) throw new Interrupted();
+  try {
+    const answer = await sendNow(tabId, method, params, STUCK_PROBE_MS);
+    stuckTabs.delete(tabId);
+    return answer;
+  } catch (error) {
+    if (!(error instanceof Hung)) throw error;
+    stuckTabs.set(tabId, Date.now());
+    throw new Stuck();
+  }
+}
+
+/** A tab whose page never answers, even after a fresh attachment. */
+class Stuck extends Error {
+  constructor() {
+    super(
+      "This tab is stuck and isn't answering (it may be busy with a page that never finishes). Close it with browser_close_tab and open the page in a new tab.",
+    );
+  }
+}
 
 /** True for the errors Chrome gives once it has let go of a tab's debugger. */
 function looksDetached(error) {
@@ -731,8 +860,10 @@ async function attachNow(tabId) {
   attached.add(tabId);
   try {
     // sendNow, not send: send recovers from drops by attaching, which would wait on this.
-    await sendNow(tabId, 'Page.enable');
-    const { frameTree } = await sendNow(tabId, 'Page.getFrameTree');
+    await sendNow(tabId, 'Page.enable', {}, ATTACH_MS);
+    // A page in an agent's tab never gets Chrome's print window, which would freeze the tab.
+    await installPrint(tabId);
+    const { frameTree } = await sendNow(tabId, 'Page.getFrameTree', {}, ATTACH_MS);
     const loaderId = frameTree.frame.loaderId;
     // Off the tab, a navigation can go unseen. The loader says whether this is another document now:
     // refs for the last one would act on the wrong elements, so they go. A missing loader clears too.
@@ -748,8 +879,14 @@ async function attachNow(tabId) {
     });
     // Pages behave as if focused and keep rendering while the tab stays in the background (except in
     // quiet tabs, see there).
-    if (!quietTabs.has(tabId)) await sendNow(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+    if (!quietTabs.has(tabId)) await sendNow(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true }, ATTACH_MS);
   } catch (error) {
+    if (error instanceof Hung) {
+      // The debugger is on, but this page won't answer its setup either. Its calls then fail in
+      // seconds until it answers again (see waitForAnswer), which sets it up afresh.
+      stuckTabs.set(tabId, Date.now());
+      throw new Stuck();
+    }
     // Only a detach leaves a drop behind; any other error (another extension's frame, say) is the
     // answer, and waiting on a drop would hold it up for nothing.
     if (!looksDetached(error)) throw error;
@@ -876,6 +1013,61 @@ async function detach(tabId, { keepCursor = false } = {}) {
   try {
     await pastForeignFrames(tabId, () => chrome.debugger.detach({ tabId }));
   } catch {}
+}
+
+// ---------------------------------------------------------------- printing
+
+/**
+ * A page that calls window.print() gets Chrome's print window, which takes the tab and freezes it
+ * until someone closes the window. In an agent's tab the call comes here instead: Tabhand makes the
+ * PDF itself, the host saves it, and the agent hears where. Only tabs Tabhand is attached to have
+ * the override, so the user's own tabs print as they always did.
+ */
+const PRINT_NOTICE = 'tabhand:print';
+const PRINT_SOURCE = `(() => {
+  if (window.tabhandPrintInstalled) return;
+  window.tabhandPrintInstalled = true;
+  window.print = () => {
+    try {
+      window.console?.debug?.(${JSON.stringify(PRINT_NOTICE)});
+    } catch {}
+  };
+})();`;
+/** How long making the PDF of a long page may take, before Tabhand gives up on it. */
+const PRINT_MS = 60_000;
+/** How long a step waits for that PDF, so its result can name the file. */
+const PRINT_WAIT_MS = 15_000;
+/** Native messaging carries a message from here up to 64 MB; no PDF is worth more of it. */
+const MAX_PRINT_CHARS = 40 * 1024 * 1024;
+
+/** Makes print() call Tabhand, in the page there now and in every one after it. */
+async function installPrint(tabId) {
+  // A console message is how the page says it printed: Chrome reports those for every document the
+  // tab shows, while a binding it adds before a document exists never reports its calls.
+  await sendNow(tabId, 'Runtime.enable', {}, ATTACH_MS);
+  await sendNow(tabId, 'Page.addScriptToEvaluateOnNewDocument', { source: PRINT_SOURCE }, ATTACH_MS);
+  await sendNow(tabId, 'Runtime.evaluate', { expression: PRINT_SOURCE }, ATTACH_MS);
+}
+
+/** The page asked to print: makes the PDF and hands it to the host, which saves it. */
+async function printTab(tabId) {
+  if (!sessionOfTab(tabId) || printing.has(tabId)) return;
+  const making = (async () => {
+    try {
+      const { data } = await sendNow(tabId, 'Page.printToPDF', { printBackground: true, preferCSSPageSize: true }, PRINT_MS);
+      if (!data || data.length > MAX_PRINT_CHARS) return;
+      const title = await chrome.tabs.get(tabId).then((tab) => tab.title ?? '', () => '');
+      port?.postMessage({ type: 'print', tabId, title, data });
+    } catch (error) {
+      noteIssue({ kind: 'print', tabId, error: String(error?.message ?? error) });
+    }
+  })();
+  printing.set(tabId, making);
+  try {
+    await making;
+  } finally {
+    printing.delete(tabId);
+  }
 }
 
 // ---------------------------------------------------------------- agent cursor
@@ -1181,7 +1373,9 @@ async function ownedTab(sessionId, tabId, { debug = true } = {}) {
   if (!debug) return tabId;
   await rememberUserTab(tab.windowId);
   lastUsed.set(tabId, Date.now());
-  await attach(tabId);
+  // A stuck tab is left as it is: attaching to it waits on the page, and probing says enough.
+  if (!stuckTabs.has(tabId)) await attach(tabId);
+  await waitForAnswer(tabId, { loading: Boolean(tab.pendingUrl) });
   // Only looks, so never worth a long wait: a page whose server hasn't answered holds it up until
   // it does (GitHub issue #1).
   if (!cursorPresent(tabId)) await Promise.race([presentCursor(tabId).catch(() => {}), sleep(2_000)]);
@@ -1330,7 +1524,7 @@ async function navigate(tabId, url, timeoutMs = PAGE_WAIT_MS) {
   const deadline = Date.now() + timeoutMs;
   const before = loadState(tabId).started;
   // Chrome answers Page.navigate only once the server does, which a slow sign-in can take minutes.
-  const navigating = send(tabId, 'Page.navigate', { url });
+  const navigating = send(tabId, 'Page.navigate', { url }, { patient: true });
   const result = await Promise.race([navigating, sleep(timeoutMs).then(() => null)]);
   if (!result) {
     navigating.catch(() => {});
@@ -2190,11 +2384,12 @@ const handlers = {
     const field = (await isFileField(tabId, backendNodeId)) ? backendNodeId : await fileFieldFromPicker(tabId, sessionId, backendNodeId);
     const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: field });
     const payload = files.map((file, index) => ({ ...file, base64: (upload?.files[index] ?? []).join('') }));
+    // A big file takes as long as it takes in the page: only the agent's cap bounds this one.
     const { exceptionDetails } = await send(tabId, 'Runtime.callFunctionOn', {
       objectId: object.objectId,
       functionDeclaration: ATTACH_FILES,
       arguments: [{ value: payload }],
-    });
+    }, { patient: true });
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description?.split('\n')[0] ?? exceptionDetails.text);
     const navigated = await settle();
     return { ...(await describe(tabId)), navigated, opened: await takeOpened(tabId) };
@@ -2335,6 +2530,7 @@ const handlers = {
         return { type: window.type, focused: window.focused, tabs: window.tabs.length, activeTab: owner };
       }),
       sessionTabs: session?.tabIds.length ?? 0,
+      stuck: [...stuckTabs.keys()],
       sessionGroups: new Set(
         (await Promise.all((session?.tabIds ?? []).map((id) => chrome.tabs.get(id).then((tab) => tab.groupId, () => -1)))).filter((id) => id !== -1),
       ).size,

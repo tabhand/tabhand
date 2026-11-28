@@ -13,7 +13,8 @@ import { cursorLook } from './settings.mjs';
 import { VERSION } from './version.mjs';
 import { narrowSnapshot } from '../extension/snapshot.js';
 
-const tabLine = ({ tabId, title, url, profile }) => `Tab ${tabId}: ${title || '(untitled)'} — ${url || '(nothing loaded yet)'}${profile ? ` (in ${profile})` : ''}`;
+const tabLine = ({ tabId, title, url, profile, printed }) =>
+  `Tab ${tabId}: ${title || '(untitled)'} — ${url || '(nothing loaded yet)'}${profile ? ` (in ${profile})` : ''}${printed ? `\nThe page asked to print, so Tabhand saved it as a PDF: ${printed}` : ''}`;
 const STATES = {
   on: 'on',
   paused: 'paused by the user',

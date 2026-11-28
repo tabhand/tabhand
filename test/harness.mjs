@@ -71,9 +71,10 @@ export async function launchTestBrowser({ extensions = [], args = [] } = {}) {
     process.env.TABHAND_TEST_BROWSER ??
     path.join(os.homedir(), 'Library/Caches/ms-playwright/chromium-1217/chrome-mac-arm64/Google Chrome for Testing.app');
   // Child processes (MCP servers, the host) inherit these, so the whole run uses its own install
-  // and bridge.
+  // and bridge, and keeps the PDFs a test's pages print out of the real Downloads folder.
   process.env.TABHAND_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'tabhand-test-data-'));
   process.env.TABHAND_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'tabhand-test-home-'));
+  process.env.TABHAND_DOWNLOADS = path.join(process.env.TABHAND_DATA_DIR, 'downloads');
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'tabhand-test-profile-'));
   await install({ userDataDir: profile });
   await install({ browser: 'chrome-for-testing' });
@@ -161,6 +162,7 @@ async function launchWindowsTestBrowser({ extensions = [], args = [] } = {}) {
   if (!browserApp) throw new Error("Set TABHAND_TEST_BROWSER to Chrome for Testing's chrome.exe");
   process.env.TABHAND_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'tabhand-test-data-'));
   process.env.TABHAND_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'tabhand-test-home-'));
+  process.env.TABHAND_DOWNLOADS = path.join(process.env.TABHAND_DATA_DIR, 'downloads');
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'tabhand-test-profile-'));
   const before = registryValue(CFT_KEY);
   await install({ userDataDir: profile });
