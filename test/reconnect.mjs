@@ -1,8 +1,9 @@
 // An agent's app can restart Tabhand's MCP server mid-task: Claude Code does when it reconnects its
 // MCP servers, and resumes a conversation in a new process after an interrupt. The new server gets
-// the old one's tabs back, as long as it's the same agent: the same conversation, or else the same
-// app process, folder and name. Another agent never gets them, and once an agent can't come back,
-// its session ends as before.
+// the old one's tabs back, for 48 hours: by the same conversation, or else the same app process,
+// folder and name. Another agent never gets them, and once an agent stays away that long, its
+// session ends as before. (Tabs an agent's app process change leaves behind are in
+// test/reclaim-tabs.mjs.)
 //
 // Runs a real native host against a fake extension (no Chrome needed), with real MCP servers.
 import { spawn } from 'node:child_process';
@@ -19,7 +20,7 @@ const bin = path.join(root, 'bin/tabhand.mjs');
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tabhand-reconnect-'));
 // The agents here are this test's own, not part of a conversation that may be running the test.
 delete process.env.CLAUDE_CODE_SESSION_ID;
-const env = { ...process.env, TABHAND_DATA_DIR: dataDir, TABHAND_HOME: dataDir, TABHAND_SESSION_GRACE_MS: '400' };
+const env = { ...process.env, TABHAND_DATA_DIR: dataDir, TABHAND_HOME: dataDir, TABHAND_SESSION_GRACE_MS: '400', TABHAND_RECONNECT_GRACE_MS: '6000' };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const results = [];
 const check = (name, ok, detail = '') => {
@@ -62,9 +63,9 @@ const otherApp = `
   server.on('exit', (code) => process.exit(code ?? 0));`;
 
 /** An MCP server, run by this test (its "app") or by another app, in a conversation if given. */
-async function agent({ fromOtherApp = false, conversation } = {}) {
+async function agent({ fromOtherApp = false, conversation, label = 'Claude' } = {}) {
   const command = process.execPath;
-  const args = fromOtherApp ? ['-e', otherApp, bin, 'mcp', '--label', 'Claude'] : [bin, 'mcp', '--label', 'Claude'];
+  const args = fromOtherApp ? ['-e', otherApp, bin, 'mcp', '--label', label] : [bin, 'mcp', '--label', label];
   const client = new Client({ name: 'tabhand-reconnect', version: '0' });
   await client.connect(new StdioClientTransport({ command, args, env: conversation ? { ...env, CLAUDE_CODE_SESSION_ID: conversation } : env }));
   const call = async (name, args = {}) => {
@@ -99,18 +100,18 @@ try {
   await restarted.client.close();
   await sleep(200);
 
-  const other = await agent({ fromOtherApp: true });
+  const other = await agent({ fromOtherApp: true, label: 'Codex' });
   listed = await other.call('browser_list_tabs');
   check('another agent in the same folder does not get it', !listed.text.includes(`Tab ${tabId}:`), listed.text);
   await other.call('browser_open_tab', { url: 'https://example.com/' });
   const otherSession = [...extension.tabs.keys()].at(-1);
   await other.client.close();
-  check('a session whose app is gone ends after the usual grace', await until(() => extension.ended.includes(otherSession), 3000), `ended: ${extension.ended.length}`);
 
   const again = await agent();
   listed = await again.call('browser_list_tabs');
   check('and the first agent can still come back for its tab', listed.text.includes(`Tab ${tabId}:`), listed.text);
   await again.client.close();
+  check('a session whose app is gone ends after the usual grace', await until(() => extension.ended.includes(otherSession), 8000), `ended: ${extension.ended.length}`);
 
   // Claude Code resumes a conversation in a new process (after an interrupt, say) and tells its MCP
   // servers which conversation they're in. Then that's what matches.

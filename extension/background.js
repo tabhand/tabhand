@@ -37,7 +37,7 @@ let helperVersion = null;
 /** Sessions whose agent has been told the helper on this computer is older than the extension. */
 const toldOldHelper = new Set();
 
-/** sessionId -> { label, groupId, windowId, tabIds: number[] } (persisted across worker restarts) */
+/** sessionId -> { label, theme, cwd, goneAt, groupId, windowId, tabIds: number[] } (persisted across worker restarts) */
 let sessions = {};
 const ready = Promise.all([chrome.storage.session.get(['sessions', 'paused']), chrome.storage.local.get('sessions')]).then(async ([stored, kept]) => {
   sessions = stored.sessions ?? (await restore(kept.sessions ?? {}));
@@ -47,6 +47,21 @@ const ready = Promise.all([chrome.storage.session.get(['sessions', 'paused']), c
 // Chrome forgets storage.session when it reloads the extension (an update does), so sessions are
 // kept in storage.local too, for agents still at work then (see restore).
 const save = () => Promise.all([chrome.storage.session.set({ sessions, paused }), chrome.storage.local.set({ sessions })]);
+
+/**
+ * How long a session whose agent went away keeps its tabs, so a restarted agent can take them back.
+ * It matches the bridge's RECONNECT_GRACE_MS (src/timeouts.mjs). After Chrome restarts, tab and
+ * group ids change and restore drops these sessions: their tabs become the user's.
+ */
+const GONE_KEEP_MS = 48 * 60 * 60_000;
+
+/** Ends sessions whose agent has been gone past GONE_KEEP_MS, so their tabs become the user's. */
+async function expireGoneSessions() {
+  for (const [sessionId, session] of Object.entries(sessions)) {
+    if (session.goneAt && Date.now() - session.goneAt > GONE_KEEP_MS) await endSession(sessionId);
+  }
+}
+ready.then(() => expireGoneSessions()).catch(() => {});
 
 /**
  * Sessions from before Chrome reloaded the extension, so that agents at work keep their tabs and
@@ -191,6 +206,7 @@ chrome.alarms.create('tabhand-tick', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener(() => {
   connect();
   detachIdleTabs();
+  expireGoneSessions().catch(() => {});
 });
 connect();
 
@@ -202,6 +218,23 @@ async function onHostMessage(message) {
     helperVersion = typeof message.version === 'string' ? message.version.slice(0, 20) : '';
     setHelper(message.type === 'standby' ? 'standby' : 'on');
     updateBadge();
+    return;
+  }
+  if (message.type === 'session-away') {
+    const session = sessions[message.sessionId];
+    if (!session) return;
+    session.goneAt = Date.now();
+    // Its tabs are idle now, not two minutes after the agent's last step: the next sweep lets go
+    // of their debuggers (the cursor fades, the icon comes back). A returning agent reattaches.
+    for (const tabId of session.tabIds) lastUsed.delete(tabId);
+    await save();
+    return;
+  }
+  if (message.type === 'session-back') {
+    const session = sessions[message.sessionId];
+    if (!session?.goneAt) return;
+    delete session.goneAt;
+    await save();
     return;
   }
   if (message.type === 'session-ended') {
@@ -220,8 +253,14 @@ async function onHostMessage(message) {
     const params = message.params ?? {};
     // The look `tabhand cursor` set on the computer, if the agent's helper sent one (0.12 on).
     const look = cleanLook(message.look);
-    if (sessions[message.sessionId]) sessions[message.sessionId].look = look;
-    const run = () => handler(message.sessionId, message.label, params, message.theme, look);
+    const session = sessions[message.sessionId];
+    if (session) {
+      session.look = look;
+      if (typeof message.cwd === 'string') session.cwd = message.cwd.slice(0, 1000);
+      // A command proves its agent is here, even if a bridge that went away couldn't say so.
+      delete session.goneAt;
+    }
+    const run = () => handler(message.sessionId, message.label, params, message.theme, look, message.cwd);
     // Steps in a tab can be cut short by a dialog; closing a tab or answering one can't.
     const result =
       Number.isInteger(params.tabId) && !['handle_dialog', 'close_tab'].includes(message.cmd)
@@ -235,7 +274,7 @@ async function onHostMessage(message) {
     if (pdf) await Promise.race([pdf, sleep(PRINT_WAIT_MS)]);
     port?.postMessage({ type: 'response', id: message.id, ok: true, result: noteOldHelper(message.sessionId, message.cmd, result) });
   } catch (error) {
-    port?.postMessage({ type: 'response', id: message.id, ok: false, error: String(error?.message ?? error) });
+    port?.postMessage({ type: 'response', id: message.id, ok: false, error: String(error?.message ?? error), refusal: error?.refusal });
   }
 }
 
@@ -532,7 +571,8 @@ const openedBy = new Map();
 const OPEN_MATCH_MS = 3_000;
 const BLANK_MATCH_MS = 1_000;
 
-const sessionOfTab = (tabId) => Object.values(sessions).find((session) => session.tabIds.includes(tabId));
+const sessionEntryOfTab = (tabId) => Object.entries(sessions).find(([, session]) => session.tabIds.includes(tabId));
+const sessionOfTab = (tabId) => sessionEntryOfTab(tabId)?.[1];
 
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   if (cursorPresent(tabId)) inCursorWorld(tabId, { action: 'greet' }).catch(() => {});
@@ -1435,23 +1475,36 @@ async function setCursorHidden(tabId, hidden) {
 
 // ---------------------------------------------------------------- sessions and tabs
 
-function sessionFor(sessionId, label, theme, look) {
+function sessionFor(sessionId, label, theme, look, cwd) {
   sessions[sessionId] ??= { label, theme: theme ?? 'agent', groupId: null, windowId: null, tabIds: [] };
-  if (look !== undefined) sessions[sessionId].look = look;
-  return sessions[sessionId];
+  const session = sessions[sessionId];
+  if (look !== undefined) session.look = look;
+  if (typeof cwd === 'string' && cwd) session.cwd = cwd.slice(0, 1000);
+  delete session.goneAt;
+  return session;
+}
+
+/** An error that says who owns the tab, so the bridge can let a restarted agent take it back. */
+function refused(tabId, kind, text, owner) {
+  return Object.assign(new Error(text), {
+    refusal: { tabId, kind, ...(owner ? { sessionId: owner[0], label: owner[1].label, cwd: owner[1].cwd } : {}) },
+  });
 }
 
 /** Every tab command goes through here: agents can only reach tabs their own session opened. */
 async function ownedTab(sessionId, tabId, { debug = true } = {}) {
-  const session = sessions[sessionId];
-  if (!session || !session.tabIds.includes(tabId)) {
-    throw new Error(`Tab ${tabId} is not one of this session's tabs. Use browser_open_tab or browser_list_tabs.`);
-  }
   let tab;
   try {
     tab = await chrome.tabs.get(tabId);
   } catch {
-    throw new Error(`Tab ${tabId} was closed.`);
+    throw refused(tabId, 'closed', 'That tab was closed.');
+  }
+  const session = sessions[sessionId];
+  if (!session?.tabIds.includes(tabId)) {
+    const owner = sessionEntryOfTab(tabId);
+    throw owner
+      ? refused(tabId, 'session', "That tab belongs to another agent's session.", owner)
+      : refused(tabId, 'user', "That tab is the user's, not one of this session's.");
   }
   if (!debug) return tabId;
   await rememberUserTab(tab.windowId);
@@ -2388,9 +2441,9 @@ async function drawnSnapshot(tabId, narrow, last) {
 }
 
 const handlers = {
-  async open_tab(sessionId, label, { url }, theme, look) {
+  async open_tab(sessionId, label, { url }, theme, look, cwd) {
     const target = url ? normalizeUrl(url) : null;
-    const session = sessionFor(sessionId, label, theme, look);
+    const session = sessionFor(sessionId, label, theme, look, cwd);
     const windowId = await pickWindow(session);
     session.windowId = windowId;
     // Time each step; a slow open gets recorded in diagnostics with the step that stalled.
@@ -2422,6 +2475,27 @@ const handlers = {
     const total = Object.values(timings).reduce((sum, ms) => sum + ms, 0);
     if (total > 5_000) noteIssue({ kind: 'slow-open', tabId: tab.id, timings });
     return { ...(await describe(tab.id)), ...(loading ? { loading, requested: target } : {}) };
+  },
+
+  // A tab an earlier session of the same agent left: the bridge checked the label and folder.
+  async adopt_tab(sessionId, label, { tabId }, theme, look, cwd) {
+    const owner = sessionEntryOfTab(tabId);
+    if (!owner || owner[0] === sessionId) throw new Error(`Tab ${tabId} isn't another session's, so it can't be taken over.`);
+    let tab;
+    try {
+      tab = await chrome.tabs.get(tabId);
+    } catch {
+      throw new Error('That tab was closed.');
+    }
+    const session = sessionFor(sessionId, label, theme, look, cwd);
+    owner[1].tabIds = owner[1].tabIds.filter((id) => id !== tabId);
+    if (!owner[1].tabIds.length) delete sessions[owner[0]];
+    if (!session.tabIds.includes(tabId)) session.tabIds.push(tabId);
+    lastUsed.set(tabId, Date.now());
+    await save();
+    await addToGroup(session, tabId, tab.windowId);
+    await save();
+    return { ...(await describe(tabId)), adopted: true };
   },
 
   async navigate(sessionId, _label, { tabId, url }) {
@@ -2808,16 +2882,28 @@ const handlers = {
     }
   },
 
-  async list_tabs(sessionId) {
+  async list_tabs(sessionId, label, _params, _theme, _look, cwd) {
     const session = sessions[sessionId];
-    if (!session) return { tabs: [] };
     const tabs = [];
-    for (const tabId of session.tabIds) {
+    for (const tabId of session?.tabIds ?? []) {
       try {
         tabs.push(await describe(tabId));
       } catch {}
     }
-    return { tabs };
+    // Tabs another session of this agent left in the same folder. Whether its agent is still
+    // connected is only known to the bridge, which decides if they can be taken over.
+    const left = [];
+    if (cwd) {
+      for (const [id, other] of Object.entries(sessions)) {
+        if (id === sessionId || other.label !== label || other.cwd !== cwd) continue;
+        for (const tabId of other.tabIds) {
+          try {
+            left.push({ ...(await describe(tabId)), sessionId: id, label: other.label, cwd: other.cwd });
+          } catch {}
+        }
+      }
+    }
+    return { tabs, left };
   },
 
   async reload_extension() {

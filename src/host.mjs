@@ -14,14 +14,11 @@ import net from 'node:net';
 import { readMessages, writeMessage } from './native-messaging.mjs';
 import { savePdf } from './pdf.mjs';
 import { WINDOWS, dataDir, logPath, socketPath, tokenPath } from './paths.mjs';
-import { REQUEST_TIMEOUT_MS } from './timeouts.mjs';
+import { REQUEST_TIMEOUT_MS, RECONNECT_GRACE_MS } from './timeouts.mjs';
 import { VERSION } from './version.mjs';
 import { cleanLook } from '../extension/themes.js';
 
 const SESSION_GRACE_MS = Number(process.env.TABHAND_SESSION_GRACE_MS) || 30_000;
-/** How long a session waits for its agent to come back: while its app is still open, or for a
- *  conversation that may be resumed. A restarted agent gets the tabs back (see reclaim). */
-const RECONNECT_GRACE_MS = Number(process.env.TABHAND_RECONNECT_GRACE_MS) || 10 * 60_000;
 /**
  * What the extension is told this helper's version is. A test sets it to be an install from before
  * the extension, which is what an npm side that wasn't updated looks like (test/version-drift.mjs).
@@ -43,16 +40,6 @@ const OPENING_ACTIONS = new Set(['click', 'drag', 'press_key', 'type']);
 const extensionId = /chrome-extension:\/\/([a-p]{32})/.exec(process.argv.join(' '))?.[1] ?? null;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-/** Whether a process is still running. */
-function running(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error.code === 'EPERM';
-  }
-}
 
 /**
  * A Chrome profile as agents see it: an id its extension keeps for good, and the name the user gave
@@ -381,7 +368,7 @@ export async function runHost() {
     const entry = relayed.get(message.id);
     if (!entry) return;
     relayed.delete(message.id);
-    toBridge(entry.socket, { type: 'relay-response', rid: entry.rid, ok: message.ok, result: message.result, error: message.error });
+    toBridge(entry.socket, { type: 'relay-response', rid: entry.rid, ok: message.ok, result: message.result, error: message.error, refusal: message.refusal });
   };
   const onBridgeLine = (socket, message) => {
     bridgeLine = socket;
@@ -395,10 +382,13 @@ export async function runHost() {
         label: message.label,
         theme: message.theme,
         look: message.look,
+        cwd: message.cwd,
         cmd: message.cmd,
         params: message.params ?? {},
         userInChrome: message.userInChrome,
       });
+    } else if (message.type === 'relay-away' || message.type === 'relay-back') {
+      writeMessage(process.stdout, { type: message.type === 'relay-away' ? 'session-away' : 'session-back', sessionId: message.sessionId });
     } else if (message.type === 'relay-end') {
       writeMessage(process.stdout, { type: 'session-ended', sessionId: message.sessionId });
     }
@@ -440,8 +430,8 @@ export async function runHost() {
   /**
    * The session a restarted MCP server takes over: one still waiting for an agent of the same name
    * in the same conversation (Claude Code keeps it when it resumes one in a new process), or, when
-   * the app doesn't say, run by the same app process in the same folder. Another agent, even in the
-   * same folder, has another conversation or app process, so it never gets these tabs.
+   * the app doesn't say, run by the same app process in the same folder. A restarted agent whose
+   * key misses can still take back its tabs (see canAdopt).
    */
   function reclaim(client) {
     const same = (gone) =>
@@ -452,6 +442,29 @@ export async function runHost() {
       if (same(gone) && (!found || gone.since > found.since)) found = { sessionId, since: gone.since };
     }
     return found?.sessionId ?? null;
+  }
+
+  /**
+   * Whether a tab that belongs to another session may be taken over by this one. Only from an agent
+   * that has gone away (never one still connected), and only by the same agent label in the same
+   * folder: a restarted app whose process changed, so the reclaim key above missed. The extension
+   * says who owns the tab and its label and folder.
+   */
+  function canAdopt(entry, refusal) {
+    if (entry.adopted || refusal.kind !== 'session' || !Number.isInteger(refusal.tabId)) return false;
+    if (!refusal.sessionId || sessions.has(refusal.sessionId)) return false;
+    const caller = sessions.get(entry.sessionId);
+    return Boolean(caller?.cwd) && caller.label === refusal.label && caller.cwd === refusal.cwd;
+  }
+
+  /** Moves a tab the extension refused into this session, then lets the caller retry its command. */
+  async function adoptTab(entry, refusal) {
+    const target = entry.via ?? null;
+    const answer = await ask(target, entry.sessionId, 'adopt_tab', { tabId: refusal.tabId }, 10_000);
+    if (!answer.ok) return false;
+    homes.set(refusal.tabId, { target, sessionId: entry.sessionId });
+    log('a restarted agent took back a tab from its earlier session');
+    return true;
   }
   /** @type {Map<number, {socket: net.Socket, id: unknown, cmd: string, timer: NodeJS.Timeout, frontBefore?: Promise<number | null>}>} */
   const pending = new Map();
@@ -548,14 +561,23 @@ export async function runHost() {
       // A session coming back keeps its id; a new one may be a restarted MCP server taking over.
       const known = aliases.get(sessionId) ?? (sessions.has(sessionId) || waiting.has(sessionId) ? sessionId : null);
       const id = known ?? reclaim(client) ?? sessionId;
+      const takenOver = id !== sessionId || sessions.has(id) || waiting.has(id);
       if (id !== sessionId) aliases.set(sessionId, id);
       client.sessionId = id;
+      // A conversation is the session's own: a server that took it over without one did not end
+      // it, so a later server in that conversation can still find it.
+      if (!client.conversation) client.conversation = waiting.get(id)?.conversation ?? sessions.get(id)?.conversation ?? null;
       clearTimeout(endTimers.get(id));
       endTimers.delete(id);
       waiting.delete(id);
       const previous = sessions.get(id);
       if (previous && previous.socket !== client.socket) previous.socket.destroy();
       sessions.set(id, client);
+      if (takenOver) {
+        // The session's tabs are still its own in the extension: it is at work again.
+        toExtension({ type: 'session-back', sessionId: id });
+        for (const target of touched.get(id) ?? []) send(target.socket, { type: 'relay-back', sessionId: id });
+      }
       // Back after the bridge moved to another profile: its choice of profile still stands. That
       // profile may not have reconnected yet, so it's looked up when the session's next tab opens.
       if (message.profile && !routes.get(id)?.pinned) {
@@ -629,56 +651,63 @@ export async function runHost() {
         }
       }
       const id = nextId++;
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        // It may have done something over there before going quiet: that profile hears when the session ends.
-        if (entry.via) {
-          if (!touched.has(entry.sessionId)) touched.set(entry.sessionId, new Set());
-          touched.get(entry.sessionId).add(entry.via);
-        }
-        send(client.socket, { type: 'response', id: message.id, ok: false, error: 'Chrome did not answer in time.' });
-      }, REQUEST_TIMEOUT_MS);
-      const entry = { socket: client.socket, id: message.id, cmd, params, timer, startedAt: Date.now(), sessionId: client.sessionId, label: client.label, theme: client.theme, look: client.look, tried: new Set() };
+      const entry = { socket: client.socket, id: message.id, cmd, params, startedAt: Date.now(), sessionId: client.sessionId, label: client.label, theme: client.theme, look: client.look, cwd: client.cwd, tried: new Set() };
       pending.set(id, entry);
-      const forward = () => {
-        // Work on a tab goes where the tab is.
-        const tabId = tabOf(params);
-        const home = tabId === null ? undefined : homes.get(tabId);
-        if (home) {
-          if (live(home.target)) relay(home.target, id, entry);
-          else toHere(id, entry);
-          return;
-        }
-        // New work goes to the profile the agent chose, or where the session's work moved, or here.
-        const { route, problem } = routeOf(client.sessionId);
-        // Whether the agent chose this profile, as of now: it may choose another before the answer.
-        entry.pinned = Boolean(route?.pinned);
-        const target = route ? targetOf(route.profileId) : null;
-        if (target === undefined && route.pinned) {
-          answered(id, {
-            ok: false,
-            error: `Tabhand can't reach ${route.name}, the Chrome profile you chose: its Chrome window may be closed, or Tabhand may be off there. Ask the user to open it, or choose another profile with browser_open_tab's profile option (browser_list_profiles shows them).${problem ? ` (${problem})` : ''}`,
-          });
-        } else if (target) {
-          relay(target, id, entry);
-        } else {
-          toHere(id, entry);
-        }
-      };
+      armTimeout(id, entry);
       if (OPENING_ACTIONS.has(cmd)) {
         // The extension needs to know where the user is: it only hands a Chrome window the focus
         // back when the user was in Chrome, since focusing one brings Chrome to the front.
         entry.frontBefore = frontPid();
         entry.frontBefore.then((pid) => {
           entry.userPid = pid;
-          forward();
+          forwardRequest(id, entry);
           // After forward, so entry.browserPid says which browser does the work.
           keepUserInFront(entry).catch(() => {});
         });
       } else {
-        forward();
+        forwardRequest(id, entry);
       }
     }
+  }
+
+  /** Where a request goes: to the tab's own profile, or the profile the session chose or moved to. */
+  function forwardRequest(id, entry) {
+    // Work on a tab goes where the tab is.
+    const tabId = tabOf(entry.params);
+    const home = tabId === null ? undefined : homes.get(tabId);
+    if (home) {
+      if (live(home.target)) relay(home.target, id, entry);
+      else toHere(id, entry);
+      return;
+    }
+    // New work goes to the profile the agent chose, or where the session's work moved, or here.
+    const { route, problem } = routeOf(entry.sessionId);
+    // Whether the agent chose this profile, as of now: it may choose another before the answer.
+    entry.pinned = Boolean(route?.pinned);
+    const target = route ? targetOf(route.profileId) : null;
+    if (target === undefined && route.pinned) {
+      answered(id, {
+        ok: false,
+        error: `Tabhand can't reach ${route.name}, the Chrome profile you chose: its Chrome window may be closed, or Tabhand may be off there. Ask the user to open it, or choose another profile with browser_open_tab's profile option (browser_list_profiles shows them).${problem ? ` (${problem})` : ''}`,
+      });
+    } else if (target) {
+      relay(target, id, entry);
+    } else {
+      toHere(id, entry);
+    }
+  }
+
+  /** Bounds a request that Chrome may never answer; also used again after a tab is taken back. */
+  function armTimeout(id, entry) {
+    entry.timer = setTimeout(() => {
+      pending.delete(id);
+      // It may have done something over there before going quiet: that profile hears when the session ends.
+      if (entry.via) {
+        if (!touched.has(entry.sessionId)) touched.set(entry.sessionId, new Set());
+        touched.get(entry.sessionId).add(entry.via);
+      }
+      send(entry.socket, { type: 'response', id: entry.id, ok: false, error: 'Chrome did not answer in time.' });
+    }, REQUEST_TIMEOUT_MS);
   }
 
   function onClientClosed(client) {
@@ -695,9 +724,12 @@ export async function runHost() {
     sessions.delete(sessionId);
     const since = Date.now();
     waiting.set(sessionId, { conversation: client.conversation, parent: client.parent, cwd: client.cwd, label: client.label, since });
+    // The extension keeps the session's tabs for the same while, so a restarted agent can take them
+    // back (by reclaim, or by adoption when its app process changed).
+    toExtension({ type: 'session-away', sessionId });
+    for (const target of touched.get(sessionId) ?? []) send(target.socket, { type: 'relay-away', sessionId });
     // Agents reconnect after hiccups, and an agent's app may restart its MCP server: the session only
-    // ends once its agent stays away. While its app is open, or its conversation may be resumed, it
-    // waits longer for the new server.
+    // ends once its agent stays away for RECONNECT_GRACE_MS.
     const end = () => {
       endTimers.delete(sessionId);
       waiting.delete(sessionId);
@@ -710,9 +742,11 @@ export async function runHost() {
       log('session ended');
     };
     const check = () => {
-      const mayReturn = client.conversation || (client.parent && running(client.parent));
-      if (mayReturn && Date.now() - since < RECONNECT_GRACE_MS) endTimers.set(sessionId, setTimeout(check, SESSION_GRACE_MS));
-      else end();
+      if (Date.now() - since < RECONNECT_GRACE_MS) {
+        endTimers.set(sessionId, setTimeout(check, SESSION_GRACE_MS));
+        return;
+      }
+      end();
     };
     endTimers.set(sessionId, setTimeout(check, SESSION_GRACE_MS));
   }
@@ -753,7 +787,7 @@ export async function runHost() {
     entry.via = null;
     entry.triedHere = true;
     aim(entry, process.ppid);
-    toExtension({ type: 'request', id, sessionId: entry.sessionId, label: entry.label, theme: entry.theme, look: entry.look, cmd: entry.cmd, params: entry.params, userInChrome: entry.userInChrome });
+    toExtension({ type: 'request', id, sessionId: entry.sessionId, label: entry.label, theme: entry.theme, look: entry.look, cwd: entry.cwd || undefined, cmd: entry.cmd, params: entry.params, userInChrome: entry.userInChrome });
   }
 
   /** Hands a request to a standing-by host, whose extension does it in that profile. */
@@ -761,14 +795,15 @@ export async function runHost() {
     entry.via = target;
     entry.tried.add(target);
     aim(entry, target.standby.browserPid);
-    send(target.socket, { type: 'relay', rid: id, sessionId: entry.sessionId, label: entry.label, theme: entry.theme, look: entry.look, cmd: entry.cmd, params: entry.params, userInChrome: entry.userInChrome });
+    send(target.socket, { type: 'relay', rid: id, sessionId: entry.sessionId, label: entry.label, theme: entry.theme, look: entry.look, cwd: entry.cwd || undefined, cmd: entry.cmd, params: entry.params, userInChrome: entry.userInChrome });
   }
 
   /** Asks one profile something for the bridge itself; resolves with its answer, whatever it is. */
   function ask(target, sessionId, cmd, params, ms = 5_000) {
     return new Promise((resolve) => {
       const id = nextId++;
-      const entry = { cmd, params, sessionId, label: 'Tabhand', theme: 'agent', tried: new Set(), asked: resolve };
+      const caller = sessions.get(sessionId);
+      const entry = { cmd, params, sessionId, label: caller?.label ?? 'Tabhand', theme: caller?.theme ?? 'agent', look: caller?.look, cwd: caller?.cwd, tried: new Set(), asked: resolve };
       entry.timer = setTimeout(() => answered(id, { ok: false, error: 'Chrome did not answer in time.' }), ms);
       pending.set(id, entry);
       if (target) relay(target, id, entry);
@@ -819,6 +854,7 @@ export async function runHost() {
 
     // A session can have tabs in several profiles: list them all.
     async list_tabs(sessionId) {
+      const caller = sessions.get(sessionId);
       const found = await survey(sessionId);
       const several = found.length > 1;
       const tabs = [];
@@ -828,6 +864,14 @@ export async function runHost() {
           for (const tab of p.answer.result?.tabs ?? []) {
             if (Number.isInteger(tab?.tabId)) homes.set(tab.tabId, { target: p.target, sessionId });
             tabs.push(several ? { ...tab, profile: profileLabel(p.profile) } : tab);
+          }
+          // Tabs an earlier session of the same agent left in this folder: the extension found them
+          // by its own record of that session; only sessions whose agent is gone are offered.
+          for (const tab of p.answer.result?.left ?? []) {
+            if (!Number.isInteger(tab?.tabId) || !tab.sessionId || sessions.has(tab.sessionId)) continue;
+            if (!caller?.cwd || tab.label !== caller.label || tab.cwd !== caller.cwd) continue;
+            homes.set(tab.tabId, { target: p.target, sessionId });
+            tabs.push({ tabId: tab.tabId, title: tab.title, url: tab.url, left: true, ...(several ? { profile: profileLabel(p.profile) } : {}) });
           }
           continue;
         }
@@ -885,6 +929,27 @@ export async function runHost() {
       pending.delete(id);
       clearTimeout(entry.timer);
       entry.asked(message);
+      return;
+    }
+    // The extension said which session owns the tab. A restarted agent whose reclaim key missed
+    // (its app process changed, and it has no conversation id) takes it back, then the command runs.
+    if (!message.ok && message.refusal && canAdopt(entry, message.refusal)) {
+      pending.delete(id);
+      clearTimeout(entry.timer);
+      adoptTab(entry, message.refusal).then(
+        (adopted) => {
+          if (!adopted) {
+            send(entry.socket, { type: 'response', id: entry.id, ok: false, error: String(message.error ?? '') });
+            return;
+          }
+          entry.adopted = true;
+          pending.set(id, entry);
+          armTimeout(id, entry);
+          if (entry.via) relay(entry.via, id, entry);
+          else toHere(id, entry);
+        },
+        (error) => send(entry.socket, { type: 'response', id: entry.id, ok: false, error: String(error?.message ?? error) }),
+      );
       return;
     }
     const paused = !message.ok && PAUSED.test(String(message.error ?? ''));

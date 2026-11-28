@@ -131,12 +131,13 @@ try {
   }
   check('the agent still has its three tabs after a second reload', (await listed(bridge)).length === 3, `listed: ${(await listed(bridge)).join(', ')}`);
 
-  // Once the agent goes, its group is marked done and the session isn't kept any more.
+  // Once the agent goes, its session is kept, and its tabs with it, so the same agent can take them
+  // back for 48 hours (see RECONNECT_GRACE_MS in src/timeouts.mjs).
   bridge.close();
-  await sleep(31_000);
+  await sleep(2000);
   const kept = await inExtension(`chrome.storage.local.get('sessions').then(({ sessions = {} }) => Object.keys(sessions).length)`);
   const title = await inExtension(`chrome.tabGroups.get(${group}).then((group) => group.title)`);
-  check('when the agent is done, its group says so and nothing is kept', title === 'Claude (done)' && kept === 0, `title: ${title}, kept: ${kept}`);
+  check('when the agent goes, its session is kept for a returning agent', title === 'Claude' && kept > 0, `title: ${title}, kept: ${kept}`);
 } catch (error) {
   check('test run', false, error.stack);
 } finally {
