@@ -211,7 +211,7 @@ export async function runMcpServer({ label, theme } = {}) {
 
   tool(
     'browser_click',
-    'Click an element by its ref from browser_snapshot, or else by the text it shows. Waits for any page load the click starts. Links and popups that open a new tab stay in the background, join this session, and are listed in the result. Clicking an option of a dropdown chooses it.',
+    'Click an element by its ref from browser_snapshot, or else by the text it shows. Left click by default: pass button "right" for a context menu, or double for a double-click. Waits for any page load the click starts. Links and popups that open a new tab stay in the background, join this session, and are listed in the result. Clicking an option of a dropdown chooses it.',
     {
       tabId,
       ref: z.string().optional().describe('Element ref from browser_snapshot, e.g. e123.'),
@@ -219,6 +219,8 @@ export async function runMcpServer({ label, theme } = {}) {
         .string()
         .optional()
         .describe("Instead of a ref: the visible text of the element to click, for something the snapshot gives no ref but you can see in a screenshot."),
+      button: z.enum(['left', 'right']).optional().describe('Mouse button, left by default. Right opens the context menu.'),
+      double: z.boolean().optional().describe('Click twice, so the page gets a double-click.'),
     },
     async (args) => {
       if (!args.ref && !args.text) throw new Error('Give the ref of the element to click, from browser_snapshot, or its text.');
@@ -278,7 +280,7 @@ export async function runMcpServer({ label, theme } = {}) {
 
   tool(
     'browser_press_key',
-    'Press a key in the page: Enter, Tab, Escape, Backspace, Delete, ArrowUp/Down/Left/Right, Home, End, PageUp, PageDown, Space, a single character, or a combination such as Shift+Tab.',
+    'Press a key in the page: Enter, Tab, Escape, Backspace, Delete, Insert, Home, End, PageUp, PageDown, an arrow, Space, F1 to F12, Shift, Control, Alt, Meta, a letter, a digit, or punctuation such as = , . / ; \' [ ] \\ - `, alone or combined with +, as in Shift+Tab or Meta+=.',
     { tabId, key: z.string().describe('Key or combination, e.g. Enter or Shift+Tab.') },
     async (args) => {
       const result = await call('press_key', args);

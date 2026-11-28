@@ -1388,15 +1388,21 @@ async function newTabLink(tabId, backendNodeId) {
   }
 }
 
-/** A left click at x, y, as the user would make it. */
-async function pressAt(tabId, x, y, modifiers = 0) {
+/** Clicks at x, y, as the user would: left or right, once or twice. */
+async function pressAt(tabId, x, y, { modifiers = 0, button = 'left', double = false } = {}) {
   await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
-  const press = { x, y, button: 'left', clickCount: 1, modifiers };
-  // A press cut short by a password manager's menu went through: its focus is what brought it up.
-  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...press }).catch((error) => {
-    if (!(error instanceof Interrupted)) throw error;
-  });
-  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...press });
+  // A right press tells the page its button is down, which is what brings up its context menu.
+  const down = button === 'right' ? { buttons: 2 } : {};
+  const press = (clickCount) => ({ x, y, button, clickCount, modifiers });
+  const click = async (clickCount) => {
+    // A press cut short by a password manager's menu went through: its focus is what brought it up.
+    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...press(clickCount), ...down }).catch((error) => {
+      if (!(error instanceof Interrupted)) throw error;
+    });
+    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...press(clickCount) });
+  };
+  await click(1);
+  if (double) await click(2);
 }
 
 /** What the page holds, in a few characters: it changes when something shows up or goes away. */
@@ -1911,6 +1917,7 @@ const KEYS = {
   Escape: { code: 'Escape', keyCode: 27 },
   Backspace: { code: 'Backspace', keyCode: 8 },
   Delete: { code: 'Delete', keyCode: 46 },
+  Insert: { code: 'Insert', keyCode: 45 },
   ArrowUp: { code: 'ArrowUp', keyCode: 38 },
   ArrowDown: { code: 'ArrowDown', keyCode: 40 },
   ArrowLeft: { code: 'ArrowLeft', keyCode: 37 },
@@ -1920,6 +1927,28 @@ const KEYS = {
   PageUp: { code: 'PageUp', keyCode: 33 },
   PageDown: { code: 'PageDown', keyCode: 34 },
   Space: { code: 'Space', keyCode: 32, text: ' ', key: ' ' },
+  Shift: { code: 'ShiftLeft', keyCode: 16, modifier: 8 },
+  Control: { code: 'ControlLeft', keyCode: 17, modifier: 2 },
+  Alt: { code: 'AltLeft', keyCode: 18, modifier: 1 },
+  Meta: { code: 'MetaLeft', keyCode: 91, modifier: 4 },
+};
+// F1 is key code 112, and the others follow in order.
+for (let n = 1; n <= 12; n++) KEYS[`F${n}`] = { code: `F${n}`, keyCode: 111 + n };
+
+// The DOM code and Windows key code of each single punctuation key, which a page reads to match a
+// shortcut such as Meta+= or Control+,.
+const PUNCTUATION = {
+  '=': { code: 'Equal', keyCode: 187 },
+  ',': { code: 'Comma', keyCode: 188 },
+  '.': { code: 'Period', keyCode: 190 },
+  '/': { code: 'Slash', keyCode: 191 },
+  ';': { code: 'Semicolon', keyCode: 186 },
+  "'": { code: 'Quote', keyCode: 222 },
+  '[': { code: 'BracketLeft', keyCode: 219 },
+  ']': { code: 'BracketRight', keyCode: 221 },
+  '\\': { code: 'Backslash', keyCode: 220 },
+  '-': { code: 'Minus', keyCode: 189 },
+  '`': { code: 'Backquote', keyCode: 192 },
 };
 const MODIFIERS = { Alt: 1, Control: 2, Ctrl: 2, Meta: 4, Cmd: 4, Command: 4, Shift: 8 };
 
@@ -1932,22 +1961,27 @@ async function pressKey(tabId, combo) {
     modifiers |= MODIFIERS[part];
   }
   let event;
+  // The modifiers the page sees while the key is down: a modifier key adds its own bit.
+  let held = modifiers;
   if (KEYS[name]) {
-    const { code, keyCode, text, key } = KEYS[name];
+    const { code, keyCode, text, key, modifier } = KEYS[name];
+    held |= modifier ?? 0;
     event = { key: key ?? name, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode, text };
   } else if (name.length === 1) {
     const upper = name.toUpperCase();
     const isLetter = upper >= 'A' && upper <= 'Z';
+    const isDigit = upper >= '0' && upper <= '9';
+    const punctuation = PUNCTUATION[name];
     event = {
       key: name,
-      code: isLetter ? `Key${upper}` : undefined,
-      windowsVirtualKeyCode: isLetter ? upper.charCodeAt(0) : name.charCodeAt(0),
+      code: isLetter ? `Key${upper}` : isDigit ? `Digit${upper}` : punctuation?.code,
+      windowsVirtualKeyCode: isLetter ? upper.charCodeAt(0) : punctuation?.keyCode ?? name.charCodeAt(0),
       text: modifiers & ~8 ? undefined : name,
     };
   } else {
     throw new Error(`Unknown key "${name}".`);
   }
-  await send(tabId, 'Input.dispatchKeyEvent', { type: event.text ? 'keyDown' : 'rawKeyDown', modifiers, ...event });
+  await send(tabId, 'Input.dispatchKeyEvent', { type: event.text ? 'keyDown' : 'rawKeyDown', modifiers: held, ...event });
   await send(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', modifiers, ...event, text: undefined });
 }
 
@@ -2039,13 +2073,16 @@ const handlers = {
     return { ...(await describe(tabId)), snapshot: outline, narrowed: Boolean(narrow.find || narrow.interactiveOnly) };
   },
 
-  async click(sessionId, _label, { tabId, ref, text, debugCursor }) {
+  async click(sessionId, _label, { tabId, ref, text, debugCursor, button = 'left', double = false }) {
     await ownedTab(sessionId, tabId);
+    if (button !== 'left' && button !== 'right') throw new Error('button must be left or right.');
+    // Choosing a dropdown option and following a link into a new tab are things only a plain click does.
+    const plain = button === 'left' && !double;
     const notes = [];
     const backendNodeId = await targetElement(tabId, { ref, text }, 'clicked', notes);
     const noted = (result) => (notes.length ? { ...result, notes } : result);
     const { node } = await send(tabId, 'DOM.describeNode', { backendNodeId }).catch(() => ({ node: {} }));
-    if (node.nodeName === 'OPTION') {
+    if (plain && node.nodeName === 'OPTION') {
       await cursorOnto(tabId, sessionId, await dropdownOf(tabId, backendNodeId), { click: true });
       const chose = await chooseOption(tabId, backendNodeId);
       if (chose !== null) return noted({ ...(await describe(tabId)), navigated: false, chose, opened: await takeOpened(tabId) });
@@ -2054,7 +2091,7 @@ const handlers = {
     await showCursor(tabId, sessionId, x, y, { click: true, animate: debugCursor || undefined });
     // A link into a new tab gets opened by Tabhand, in the background. Clicking it would have
     // Chrome bring its window to the front, even from a background tab, over whatever the user is in.
-    const link = await newTabLink(tabId, backendNodeId);
+    const link = plain ? await newTabLink(tabId, backendNodeId) : null;
     if (link && /^https?:/i.test(link)) {
       const { windowId, index } = await chrome.tabs.get(tabId);
       expectedOpens.push({ openerTabId: tabId, url: link, at: Date.now() });
@@ -2066,7 +2103,7 @@ const handlers = {
     if (link) expectedOpens.push({ openerTabId: tabId, url: link, at: Date.now() });
     const modifiers = link ? await backgroundTabModifier : 0;
     const settle = watchNavigation(tabId);
-    await pressAt(tabId, x, y, modifiers);
+    await pressAt(tabId, x, y, { modifiers, button, double });
     const navigated = await settle();
     return noted({ ...(await describe(tabId)), navigated, opened: await takeOpened(tabId) });
   },
