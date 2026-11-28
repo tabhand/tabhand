@@ -1393,10 +1393,10 @@ async function pressAt(tabId, x, y, { modifiers = 0, button = 'left', double = f
   await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
   // A right press tells the page its button is down, which is what brings up its context menu.
   const down = button === 'right' ? { buttons: 2 } : {};
-  const press = (clickCount) => ({ x, y, button, ...down, clickCount, modifiers });
+  const press = (clickCount) => ({ x, y, button, clickCount, modifiers });
   const click = async (clickCount) => {
     // A press cut short by a password manager's menu went through: its focus is what brought it up.
-    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...press(clickCount) }).catch((error) => {
+    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', ...press(clickCount), ...down }).catch((error) => {
       if (!(error instanceof Interrupted)) throw error;
     });
     await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...press(clickCount) });

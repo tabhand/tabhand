@@ -47,6 +47,12 @@ const page = `<!doctype html><title>Keys and clicks</title>
       log.push('contextmenu~' + idOf(event));
       report();
     });
+    // A real right-click lets go of the button: on mouseup, buttons says which are still held, none.
+    document.addEventListener('mouseup', (event) => {
+      if (event.button !== 2) return;
+      log.push('mouseup~buttons' + event.buttons);
+      report();
+    });
     document.addEventListener('click', (event) => {
       log.push('click~' + idOf(event));
       report();
@@ -163,11 +169,11 @@ try {
   let events = await clicked({ ref: rightRef });
   check('a plain click is still one click', events.join('|') === 'click~right-ref', events.join('|') || '(nothing)');
 
-  events = await clicked({ ref: rightRef, button: 'right' });
-  check('a right-click by ref shows the context menu and is not a click', events.join('|') === 'contextmenu~right-ref', events.join('|') || '(nothing)');
+  events = await clicked({ ref: rightRef, button: 'right' }, 2);
+  check('a right-click by ref shows the context menu, lets go of the button and is not a click', events.join('|') === 'contextmenu~right-ref|mouseup~buttons0', events.join('|') || '(nothing)');
 
-  events = await clicked({ text: 'Right by text', button: 'right' });
-  check('a right-click by text shows the context menu for that element', events.join('|') === 'contextmenu~right-text', events.join('|') || '(nothing)');
+  events = await clicked({ text: 'Right by text', button: 'right' }, 2);
+  check('a right-click by text shows the context menu for that element', events.join('|') === 'contextmenu~right-text|mouseup~buttons0', events.join('|') || '(nothing)');
 
   events = await clicked({ ref: doubleRef, double: true }, 3);
   check('a double-click by ref is click, click, dblclick', events.join('|') === 'click~double-ref|click~double-ref|dblclick~double-ref', events.join('|') || '(nothing)');
