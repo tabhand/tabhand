@@ -215,8 +215,11 @@ async function onHostMessage(message) {
       Number.isInteger(params.tabId) && !['handle_dialog', 'close_tab'].includes(message.cmd)
         ? await withDialogs(message.sessionId, params.tabId, message.cmd, run)
         : await run();
-    // A print this step asked for comes back with it, so its result can name the PDF.
-    const pdf = printing.get(params.tabId);
+    // A print this step asked for comes back with it, so its result can name the PDF. Opening a tab
+    // counts too: its page can print as it loads.
+    const stepTab = Number.isInteger(params.tabId) ? params.tabId : result?.tabId;
+    if (Number.isInteger(stepTab)) await notePrintAsked(stepTab);
+    const pdf = printing.get(stepTab);
     if (pdf) await Promise.race([pdf, sleep(PRINT_WAIT_MS)]);
     port?.postMessage({ type: 'response', id: message.id, ok: true, result });
   } catch (error) {
@@ -371,8 +374,6 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   }
   if (method === 'Page.javascriptDialogOpening') void onDialog(source.tabId, params);
   if (method === 'Page.javascriptDialogClosed') dialogs.delete(source.tabId);
-  // The page asked to print (see installPrint).
-  if (method === 'Runtime.consoleAPICalled' && params.type === 'debug' && params.args?.[0]?.value === PRINT_NOTICE) void printTab(source.tabId);
   // While a drag is being made (see dragFrom), Chrome hands over the drag it would start natively.
   if (method === 'Input.dragIntercepted') interceptedDrags.set(source.tabId, params.data);
   // A new page has no cursor yet: put it back where the agent left it.
@@ -1022,31 +1023,85 @@ async function detach(tabId, { keepCursor = false } = {}) {
  * until someone closes the window. In an agent's tab the call comes here instead: Tabhand makes the
  * PDF itself, the host saves it, and the agent hears where. Only tabs Tabhand is attached to have
  * the override, so the user's own tabs print as they always did.
+ *
+ * The page says it printed through a counter, not a console message: see installPrint for why the
+ * Runtime domain stays off.
  */
-const PRINT_NOTICE = 'tabhand:print';
-const PRINT_SOURCE = `(() => {
-  if (window.tabhandPrintInstalled) return;
-  window.tabhandPrintInstalled = true;
-  window.print = () => {
-    try {
-      window.console?.debug?.(${JSON.stringify(PRINT_NOTICE)});
-    } catch {}
-  };
-})();`;
+const PRINT_KEY = `tabhand_print_${crypto.randomUUID().replaceAll('-', '')}`;
+const PRINT_SECRET = crypto.randomUUID();
+
+/**
+ * Runs in the page: print() counts the calls, for Tabhand to read after a step (see takePrint).
+ *
+ * The counter is held in this closure, behind one non-enumerable symbol on print itself, so no new
+ * global turns up for a page (or an anti-bot script) to notice. print is a Proxy over Chrome's own
+ * function, which keeps the name, the length and the native source that print.toString() reports.
+ */
+function tabhandPrint({ key, secret }) {
+  const page = window;
+  const native = page.print;
+  if (typeof native !== 'function') return;
+  const mark = Symbol.for(key);
+  if (Object.prototype.hasOwnProperty.call(native, mark)) return;
+  let asked = 0;
+  Object.defineProperty(native, mark, {
+    value: (given) => {
+      if (given !== secret) return false;
+      const printed = asked > 0;
+      asked = 0;
+      return printed;
+    },
+    enumerable: false,
+    configurable: true,
+  });
+  page.print = new Proxy(native, {
+    apply() {
+      asked++;
+    },
+  });
+}
+const PRINT_SOURCE = `(${tabhandPrint})(${JSON.stringify({ key: PRINT_KEY, secret: PRINT_SECRET })})`;
 /** How long making the PDF of a long page may take, before Tabhand gives up on it. */
 const PRINT_MS = 60_000;
 /** How long a step waits for that PDF, so its result can name the file. */
 const PRINT_WAIT_MS = 15_000;
+/** How long reading the page's print count may take: a page mid-navigation never answers quickly. */
+const PRINT_CHECK_MS = 1_000;
 /** Native messaging carries a message from here up to 64 MB; no PDF is worth more of it. */
 const MAX_PRINT_CHARS = 40 * 1024 * 1024;
 
-/** Makes print() call Tabhand, in the page there now and in every one after it. */
+/**
+ * Makes print() count its calls, in the page there now and in every one after it.
+ *
+ * Runtime.enable is deliberately never sent: it is the clearest sign of automation that anti-bot
+ * scripts check for, and it makes Chrome serialise console arguments, which runs the traps they
+ * plant there. Page.addScriptToEvaluateOnNewDocument and Runtime.evaluate need no domain on, so a
+ * print is read back with one evaluate instead (see takePrint).
+ */
 async function installPrint(tabId) {
-  // A console message is how the page says it printed: Chrome reports those for every document the
-  // tab shows, while a binding it adds before a document exists never reports its calls.
-  await sendNow(tabId, 'Runtime.enable', {}, ATTACH_MS);
   await sendNow(tabId, 'Page.addScriptToEvaluateOnNewDocument', { source: PRINT_SOURCE }, ATTACH_MS);
+  // A document that was already there when Tabhand attached gets the override too.
   await sendNow(tabId, 'Runtime.evaluate', { expression: PRINT_SOURCE }, ATTACH_MS);
+}
+
+/** Whether the page asked to print since the last check, clearing the count: one cheap call. */
+async function takePrint(tabId) {
+  const expression = `window.print?.[Symbol.for(${JSON.stringify(PRINT_KEY)})]?.(${JSON.stringify(PRINT_SECRET)}) === true`;
+  try {
+    const { result } = await sendNow(tabId, 'Runtime.evaluate', { expression, returnByValue: true }, PRINT_CHECK_MS);
+    return result?.value === true;
+  } catch {
+    return false;
+  }
+}
+
+/** A step may have made the page print: makes the PDF, for the result to name. */
+async function notePrintAsked(tabId) {
+  if (!attached.has(tabId)) return;
+  // A page still coming in can't be read yet, and asking would only hold its step's answer up.
+  const state = loads.get(tabId);
+  if (state && state.started > state.stopped) return;
+  if (await takePrint(tabId)) void printTab(tabId);
 }
 
 /** The page asked to print: makes the PDF and hands it to the host, which saves it. */
