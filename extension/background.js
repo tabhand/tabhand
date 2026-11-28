@@ -2198,10 +2198,33 @@ async function takeSnapshot(tabId, narrow = {}) {
   const page = loads.get(tabId);
   const loaderId = page?.loaderId;
   const { nodes } = await send(tabId, 'Accessibility.getFullAXTree');
-  const outline = renderSnapshot(nodes, await pointerElements(tabId), narrow);
+  const { outline, drawn } = renderSnapshot(nodes, await pointerElements(tabId), narrow);
   // Reading takes a round trip or two: if the page changed meanwhile, these refs are another document's.
   if (page && loads.get(tabId) === page && page.loaderId === loaderId) rememberRefs(tabId, loaderId, outline);
-  return outline;
+  return { outline, drawn };
+}
+
+/** How long a page that has loaded but drawn nothing gets to draw before it is said to show nothing. */
+const EMPTY_WAIT_MS = 5_000;
+
+/**
+ * The page's outline, once its app has drawn something. Until an app renders its first data, the
+ * accessibility tree of a loaded page is empty: read it again for a few seconds, and take what the
+ * last read has if nothing ever appears.
+ */
+async function drawnSnapshot(tabId, narrow, last) {
+  for (const until = Date.now() + EMPTY_WAIT_MS; Date.now() < until; ) {
+    await sleep(250);
+    const reading = takeSnapshot(tabId, narrow);
+    const page = await Promise.race([reading, sleep(Math.max(1, until - Date.now())).then(() => null)]);
+    if (page === null) {
+      reading.catch(() => {});
+      return last;
+    }
+    if (page.drawn) return page;
+    last = page;
+  }
+  return last;
 }
 
 const handlers = {
@@ -2259,12 +2282,21 @@ const handlers = {
     const narrow = { find: typeof find === 'string' && find.trim() ? find.trim() : undefined, interactiveOnly: Boolean(interactiveOnly) };
     // Chrome holds the outline of a page whose server hasn't answered until it does.
     const reading = takeSnapshot(tabId, narrow);
-    const outline = await Promise.race([reading, sleep(SNAPSHOT_WAIT_MS).then(() => null)]);
-    if (outline === null) {
+    const first = await Promise.race([reading, sleep(SNAPSHOT_WAIT_MS).then(() => null)]);
+    if (first === null) {
       reading.catch(() => {});
-      return { ...(await describe(tabId)), snapshot: "(The page is still loading and has nothing to read yet. Take another snapshot in a few seconds.)", narrowed: true, loading: true };
+      return { ...(await describe(tabId)), snapshot: '(The page is still loading and has nothing to read yet. Take another snapshot in a few seconds.)', narrowed: true, loading: true };
     }
-    return { ...(await describe(tabId)), snapshot: outline, narrowed: Boolean(narrow.find || narrow.interactiveOnly) };
+    // A page that has loaded can still be drawing its first screen; see drawnSnapshot.
+    const page = first.drawn ? first : await drawnSnapshot(tabId, narrow, first);
+    if (!page.drawn) {
+      return {
+        ...(await describe(tabId)),
+        snapshot: '(The page has loaded but shows nothing yet; its app may still be drawing. Take another snapshot in a few seconds.)',
+        narrowed: Boolean(narrow.find || narrow.interactiveOnly),
+      };
+    }
+    return { ...(await describe(tabId)), snapshot: page.outline, narrowed: Boolean(narrow.find || narrow.interactiveOnly) };
   },
 
   async click(sessionId, _label, { tabId, ref, text, debugCursor, button = 'left', double = false }) {
@@ -2318,7 +2350,7 @@ const handlers = {
     // Hover menus often fade in, or wait a beat before opening, and cards (a link preview, a user's
     // profile) ask a server for their contents first.
     await settledAfterHover(tabId);
-    return { ...(await describe(tabId)), snapshot: await takeSnapshot(tabId), ...(notes.length ? { notes } : {}) };
+    return { ...(await describe(tabId)), snapshot: (await takeSnapshot(tabId)).outline, ...(notes.length ? { notes } : {}) };
   },
 
   // Presses on one element and lets go on another. See dragFrom for what pages see.

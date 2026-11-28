@@ -104,8 +104,13 @@ export function narrowSnapshot(text, { find, interactiveOnly } = {}) {
   return keep.size ? lines.filter((_, i) => keep.has(i)).join('\n') : `Nothing on the page matches "${find}".`;
 }
 
+/**
+ * The page as an outline, and whether it drew anything at all: a page whose app hasn't rendered yet
+ * has no lines to read, which is not the same as a page with nothing to act on.
+ * @returns {{ outline: string, drawn: boolean }}
+ */
 export function renderSnapshot(nodes, { clickable = new Set(), draggable = new Set() } = {}, narrow = {}) {
-  if (!nodes?.length) return '(empty page)';
+  if (!nodes?.length) return { outline: '(empty page)', drawn: false };
   // Narrowed, the whole page is read first (within reason), so a match far down still turns up.
   const narrowing = Boolean(narrow.find || narrow.interactiveOnly);
   const limit = narrowing ? 2_000_000 : MAX_CHARS;
@@ -186,11 +191,13 @@ export function renderSnapshot(nodes, { clickable = new Set(), draggable = new S
   const root = nodes.find((node) => !node.parentId) ?? nodes[0];
   walk(root, 0, '');
   const more = 'Pass find: "some text" to read just that part, or interactiveOnly: true for only what you can act on.';
+  const whole = lines.join('\n');
+  if (!whole) return { outline: '(no readable content)', drawn: false };
   if (narrowing) {
-    const narrowed = narrowSnapshot(lines.join('\n'), narrow);
-    if (narrowed.length <= MAX_CHARS) return narrowed;
-    return `${narrowed.slice(0, narrowed.lastIndexOf('\n', MAX_CHARS))}\n… (still very long. Narrow it with more specific find text.)`;
+    const narrowed = narrowSnapshot(whole, narrow);
+    if (narrowed.length <= MAX_CHARS) return { outline: narrowed, drawn: true };
+    return { outline: `${narrowed.slice(0, narrowed.lastIndexOf('\n', MAX_CHARS))}\n… (still very long. Narrow it with more specific find text.)`, drawn: true };
   }
   if (truncated) lines.push(`… (snapshot truncated: the page is very long. ${more})`);
-  return lines.join('\n') || '(no readable content)';
+  return { outline: lines.join('\n'), drawn: true };
 }
