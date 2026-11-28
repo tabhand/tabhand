@@ -38,6 +38,8 @@ export class BridgeClient {
     /** The Chrome profile the agent chose, if it did: told to the bridge each time this connects. */
     this.profile = null;
     this.knowsProfiles = false;
+    /** The version of the Tabhand extension the bridge talks to, from its welcome. */
+    this.extensionVersion = null;
   }
 
   connect() {
@@ -82,6 +84,8 @@ export class BridgeClient {
             clearTimeout(timer);
             // Bridges from 0.9 on can tell Chrome profiles apart.
             this.knowsProfiles = message.profiles === true;
+            // The extension's own version: newer than this code means the npm side wasn't updated.
+            this.extensionVersion = typeof message.extension === 'string' && message.extension ? message.extension : null;
             // A restarted MCP server may have taken over its earlier session's tabs.
             if (typeof message.sessionId === 'string' && /^[A-Za-z0-9-]{8,64}$/.test(message.sessionId)) this.sessionId = message.sessionId;
             this.socket = socket;

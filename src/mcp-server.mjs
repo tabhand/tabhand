@@ -11,6 +11,7 @@ import { BridgeClient, OLD_BRIDGE } from './bridge-client.mjs';
 import { detectHarness } from './harness.mjs';
 import { cursorLook } from './settings.mjs';
 import { VERSION } from './version.mjs';
+import { compareVersions } from '../extension/versions.js';
 import { narrowSnapshot } from '../extension/snapshot.js';
 
 const tabLine = ({ tabId, title, url, profile, printed }) =>
@@ -24,6 +25,8 @@ const STATES = {
 /** One line per Chrome profile, for browser_list_profiles. */
 const profileLine = (p) =>
   `- ${p.name ? `"${p.name}"` : 'Unnamed'} (id ${p.id}): ${STATES[p.state] ?? p.state}` +
+  (p.version ? `, Tabhand ${p.version}` : '') +
+  (p.bridge ? ', runs the bridge' : '') +
   (p.tabs ? `, ${p.tabs === 1 ? 'one of your tabs' : `${p.tabs} of your tabs`}` : '') +
   (p.chosen && p.state !== 'on'
     ? ". You chose it, so your new tabs can't open until it's back, unless you choose another profile."
@@ -39,6 +42,9 @@ const loadingNote = (result) =>
 /** Tabhand in Chrome older than this MCP server, which doesn't know a command yet. */
 const newerExtension = (what) =>
   `${what} needs Tabhand ${VERSION} in Chrome, and Chrome has an older one. Chrome updates it from the Chrome Web Store on its own within a day; the user can update it now at chrome://extensions (Developer mode, then Update).`;
+/** Chrome newer than this MCP server: an npx install from before the extension (GitHub issue #4). */
+const newerChrome = (extensionVersion) =>
+  `Chrome has Tabhand ${extensionVersion} and this MCP server is ${VERSION}. Ask the user to run npx tabhand@latest setup and restart the agent.`;
 const navigatedNote = (result) =>
   (result.chose ? `\nChose "${result.chose}" in the dropdown.` : '') +
   (result.notes?.length ? `\n${result.notes.join('\n')}` : '') +
@@ -101,12 +107,27 @@ export async function runMcpServer({ label, theme } = {}) {
     if (!bridge.knowsProfiles) throw new Error(OLD_BRIDGE);
   };
 
+  /** The warning about Chrome's Tabhand being newer, once the bridge has said which it is. */
+  const drift = () => (bridge?.extensionVersion && compareVersions(bridge.extensionVersion, VERSION) > 0 ? newerChrome(bridge.extensionVersion) : null);
+  /** Whether the agent has heard about the versions already: the first result says it once. */
+  let saidDrift = false;
+  /** Puts the versions first in the session's first result, where the agent can't miss it. */
+  const withDrift = (result) => {
+    const warning = saidDrift ? null : drift();
+    const at = warning && Array.isArray(result?.content) ? result.content.findIndex((item) => item?.type === 'text') : -1;
+    if (at < 0) return result;
+    saidDrift = true;
+    const content = [...result.content];
+    content[at] = { ...content[at], text: `${warning}\n${content[at].text}` };
+    return { ...result, content };
+  };
+
   const tool = (name, description, inputSchema, run, annotations = {}) =>
     server.registerTool(name, { description, inputSchema, annotations: { openWorldHint: true, ...annotations } }, async (args) => {
       try {
-        return await run(args);
+        return withDrift(await run(args));
       } catch (error) {
-        return { isError: true, content: [{ type: 'text', text: String(error?.message ?? error) }] };
+        return withDrift({ isError: true, content: [{ type: 'text', text: String(error?.message ?? error) }] });
       }
     });
 
@@ -159,7 +180,10 @@ export async function runMcpServer({ label, theme } = {}) {
       }
       if (profiles.length > 1) lines.push('To choose one, pass its name or id as profile to browser_open_tab.');
       const heading = profiles.length === 1 ? 'Tabhand is in one Chrome profile:' : `Tabhand is in ${profiles.length} Chrome profiles:`;
-      return text(`${heading}\n${lines.join('\n')}`);
+      // Every list says it, the first result of the session included (see withDrift).
+      const warning = drift();
+      if (warning) saidDrift = true;
+      return text(`${warning ? `${warning}\n` : ''}${heading}\n${lines.join('\n')}`);
     },
     { readOnlyHint: true },
   );

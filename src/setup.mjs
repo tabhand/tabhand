@@ -13,6 +13,7 @@ import { fromCheckout, install, status, uninstall } from './install.mjs';
 import { STORE_EXTENSION_ID, STORE_URL, WINDOWS, installDir, installedExtensionDir, launcherPath, nativeHostDirs } from './paths.mjs';
 import * as windows from './windows.mjs';
 import { VERSION } from './version.mjs';
+import { compareVersions } from '../extension/versions.js';
 import { Interrupted, Region, Terminal, now, pick, waitFor } from './livery.mjs';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -450,6 +451,9 @@ export async function report({ log = console.log } = {}) {
   if (extension) {
     const stale = extension.known && !extension.store && extension.version !== VERSION;
     log(`✓ Chrome extension connected (${describe(extension)}${stale ? `; run \`tabhand setup\` to update it to ${VERSION}` : ''})`);
+    if (extension.known && compareVersions(extension.version, VERSION) > 0) {
+      log(`! Chrome has Tabhand ${extension.version} and this MCP server is ${VERSION}. Run \`npx tabhand@latest setup\` in a terminal, then restart your agents.`);
+    }
     adviseOnCopies(extension, log);
   } else {
     log(`✗ Chrome extension not connected. Is Chrome open with the Tabhand extension on? Get it from ${STORE_URL}`);

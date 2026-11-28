@@ -22,6 +22,11 @@ const SESSION_GRACE_MS = Number(process.env.TABHAND_SESSION_GRACE_MS) || 30_000;
 /** How long a session waits for its agent to come back: while its app is still open, or for a
  *  conversation that may be resumed. A restarted agent gets the tabs back (see reclaim). */
 const RECONNECT_GRACE_MS = Number(process.env.TABHAND_RECONNECT_GRACE_MS) || 10 * 60_000;
+/**
+ * What the extension is told this helper's version is. A test sets it to be an install from before
+ * the extension, which is what an npm side that wasn't updated looks like (test/version-drift.mjs).
+ */
+const HELPER_VERSION = process.env.TABHAND_HELPER_VERSION === undefined ? VERSION : process.env.TABHAND_HELPER_VERSION || null;
 /** What the extension answers while the user has paused Tabhand in that Chrome profile. */
 const PAUSED = /^The user paused Tabhand/;
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
@@ -60,6 +65,11 @@ const cleanProfile = (given, fallbackId) => ({
 });
 /** How agents read a profile's name: "Work", or an unnamed one by its id. */
 const profileLabel = (profile) => (profile.name ? `"${profile.name}"` : `the unnamed profile ${profile.id}`);
+/** The version of Tabhand in an extension or helper, as agents see it; null when it doesn't say. */
+const cleanVersion = (given) => {
+  const version = String(given ?? '');
+  return /^\d+(\.\d+){0,2}$/.test(version) ? version.slice(0, 20) : null;
+};
 
 function log(message) {
   try {
@@ -397,7 +407,7 @@ export async function runHost() {
   while (await isSocketLive(socketPath())) {
     await Promise.race([hello, sleep(2000)]);
     log('another Chrome profile runs the bridge; standing by');
-    writeMessage(process.stdout, { type: 'standby' });
+    writeMessage(process.stdout, { type: 'standby', ...(HELPER_VERSION ? { version: HELPER_VERSION } : {}) });
     await standBy(() => ({ version: extensionVersion, profile }), onBridgeLine, (socket) => (standbyLine = socket));
     relayed.clear();
     bridgeLine = null;
@@ -554,7 +564,7 @@ export async function runHost() {
       }
       // The agent says hello with this id from now on, so a helper that restarts (with Chrome's
       // extension, say) still knows it by the session it took over.
-      send(client.socket, { type: 'welcome', version: VERSION, profiles: true, sessionId: id });
+      send(client.socket, { type: 'welcome', version: VERSION, extension: cleanVersion(extensionVersion), profiles: true, sessionId: id });
       log(known || id === sessionId ? 'session connected' : 'session taken over by a restarted agent');
       return;
     }
@@ -793,12 +803,15 @@ export async function runHost() {
             id: p.profile.id,
             name: p.profile.name,
             state: p.state,
+            // The version of Tabhand in that profile's extension, and whether its helper runs the bridge.
+            version: cleanVersion(p.target ? p.target.standby.version : extensionVersion),
+            bridge: !p.target,
             tabs: p.answer.ok ? (p.answer.result?.tabs ?? []).length : tabsAt(p.target, sessionId),
             newTabs: p === next,
             chosen: Boolean(route?.pinned && p === routed),
           })),
           // Hosts that started before Tabhand was updated can't take work until Chrome restarts them.
-          ...outdated.map((s) => ({ id: s.standby.profile.id, name: s.standby.profile.name, state: 'outdated', tabs: 0, newTabs: false, chosen: false })),
+          ...outdated.map((s) => ({ id: s.standby.profile.id, name: s.standby.profile.name, state: 'outdated', version: cleanVersion(s.standby.version), bridge: false, tabs: 0, newTabs: false, chosen: false })),
         ],
         chosenMissing: route?.pinned && !routed ? route.name : null,
       };
@@ -944,6 +957,6 @@ export async function runHost() {
     // A named pipe has no file mode to set.
     if (!WINDOWS) fs.chmodSync(socketPath(), 0o600);
     log('listening');
-    toExtension({ type: 'active' });
+    toExtension({ type: 'active', ...(HELPER_VERSION ? { version: HELPER_VERSION } : {}) });
   });
 }

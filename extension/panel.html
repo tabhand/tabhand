@@ -79,6 +79,7 @@
         filter: grayscale(0.85) brightness(1.02);
       }
       [data-state='setup'] .paint,
+      [data-state='outdated'] .paint,
       [data-state='away'] .paint {
         filter: hue-rotate(-14deg) saturate(1.1) brightness(0.95);
       }
@@ -613,7 +614,7 @@
       </section>
       <p class="lede" id="lede" hidden></p>
       <button class="code" id="command" type="button" title="Copy" hidden>
-        <span class="dollar">$</span> npx tabhand setup
+        <span class="dollar">$</span> <span id="command-text">npx tabhand setup</span>
         <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
           <rect x="5.5" y="5.5" width="8" height="8" rx="1.6" />
           <path d="M10.5 3.5v-.5A1.5 1.5 0 0 0 9 1.5H3A1.5 1.5 0 0 0 1.5 3v6A1.5 1.5 0 0 0 3 10.5h.5" />

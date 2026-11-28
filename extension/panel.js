@@ -7,6 +7,7 @@ import { MAX_ICON_BYTES, parseGlyphSvg } from './glyph-svg.js';
 
 const $ = (id) => document.getElementById(id);
 const SETUP_COMMAND = 'npx tabhand setup';
+const UPDATE_COMMAND = 'npx tabhand@latest setup';
 // Chrome closes a toolbar popup when it asks for a permission or opens a file chooser, so both
 // happen in this same page opened as a small window of its own.
 const openedAs = location.hash.slice(1);
@@ -108,8 +109,8 @@ function agentRow(agent) {
 
 function render() {
   if (!state) return;
-  const { paused, helper, agents, name, version } = state;
-  const kind = paused ? 'paused' : helper === 'missing' ? 'setup' : helper === 'standby' ? 'standby' : helper === 'off' ? 'away' : agents.length ? 'working' : 'ready';
+  const { paused, helper, outdated, agents, name, version } = state;
+  const kind = outdated ? 'outdated' : paused ? 'paused' : helper === 'missing' ? 'setup' : helper === 'standby' ? 'standby' : helper === 'off' ? 'away' : agents.length ? 'working' : 'ready';
   document.body.dataset.state = kind;
 
   $('chip').textContent = name || 'Not named';
@@ -122,7 +123,8 @@ function render() {
   toggle.className = paused ? 'pill hot' : 'pill';
   toggle.textContent = paused ? 'Resume' : kind === 'standby' ? 'Pause Tabhand here' : 'Pause every agent';
   toggle.hidden = kind === 'setup' || kind === 'away';
-  $('command').hidden = !(kind === 'setup' || kind === 'away');
+  $('command').hidden = !(kind === 'setup' || kind === 'away' || kind === 'outdated');
+  $('command-text').textContent = kind === 'outdated' ? UPDATE_COMMAND : SETUP_COMMAND;
 
   if (kind === 'working') {
     headline('Agents are', 'working.');
@@ -136,6 +138,10 @@ function render() {
     headline('Agents are', 'paused.');
     show('lede', null);
     show('note', 'No agent can open or use a tab until you resume.');
+  } else if (kind === 'outdated') {
+    headline('Your helper is', 'older.');
+    show('lede', `Tabhand’s helper on ${computer()} is older than the extension (${version}). Run this in ${terminal()}, then restart your agents:`);
+    if (Date.now() > saidSomething) show('note', 'Chrome updates the extension by itself; the helper only changes when you run that command.');
   } else if (kind === 'setup') {
     // Named, it's most likely a browser installed after Tabhand was set up with an older version.
     const browser = where.browser;
@@ -474,7 +480,7 @@ $('toggle').addEventListener('click', async () => {
 });
 
 $('command').addEventListener('click', async () => {
-  await navigator.clipboard.writeText(SETUP_COMMAND).catch(() => {});
+  await navigator.clipboard.writeText($('command-text').textContent).catch(() => {});
   show('note', `Copied. Paste it in ${terminal()}, then come back here.`);
   saidSomething = Date.now() + 4000;
 });

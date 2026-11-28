@@ -9,6 +9,7 @@ import { badgeImage, tabhandBadge } from './badge.js';
 import { tabhandCursor } from './cursor.js';
 import { renderSnapshot } from './snapshot.js';
 import { cleanLook, themeFor } from './themes.js';
+import { helperOutdated, oldHelperNote } from './versions.js';
 import * as windows from './windows.js';
 
 const HOST_NAME = 'dev.tabhand.bridge';
@@ -31,6 +32,10 @@ let welcomePending = false;
 let userInChrome = { value: undefined, at: 0 };
 /** Set once the helper says it's 0.8 or later: older ones can't pass dialogs on to the agent. */
 let helperAnswersDialogs = false;
+/** The helper's own version, once it says ('' for one from before it said). null until one connects. */
+let helperVersion = null;
+/** Sessions whose agent has been told the helper on this computer is older than the extension. */
+const toldOldHelper = new Set();
 
 /** sessionId -> { label, groupId, windowId, tabIds: number[] } (persisted across worker restarts) */
 let sessions = {};
@@ -142,6 +147,7 @@ async function restyleSessions() {
 
 function connect() {
   if (port) return;
+  helperVersion = null;
   try {
     port = chrome.runtime.connectNative(HOST_NAME);
   } catch {
@@ -173,6 +179,9 @@ function setHelper(state) {
   updateBadge();
 }
 
+/** Whether the helper on this computer is older than this extension (or too old to say which it is). */
+const helperIsOld = () => (helper === 'on' || helper === 'standby') && helperOutdated(helperVersion, VERSION);
+
 chrome.runtime.onStartup.addListener(connect);
 chrome.runtime.onInstalled.addListener(({ reason }) => {
   if (reason === 'install') welcomePending = true;
@@ -190,10 +199,13 @@ async function onHostMessage(message) {
   welcomePending = false;
   if (message.type === 'standby' || message.type === 'active') {
     helperAnswersDialogs = true;
+    helperVersion = typeof message.version === 'string' ? message.version.slice(0, 20) : '';
     setHelper(message.type === 'standby' ? 'standby' : 'on');
+    updateBadge();
     return;
   }
   if (message.type === 'session-ended') {
+    toldOldHelper.delete(message.sessionId);
     await endSession(message.sessionId);
     return;
   }
@@ -221,7 +233,7 @@ async function onHostMessage(message) {
     if (Number.isInteger(stepTab)) await notePrintAsked(stepTab);
     const pdf = printing.get(stepTab);
     if (pdf) await Promise.race([pdf, sleep(PRINT_WAIT_MS)]);
-    port?.postMessage({ type: 'response', id: message.id, ok: true, result });
+    port?.postMessage({ type: 'response', id: message.id, ok: true, result: noteOldHelper(message.sessionId, message.cmd, result) });
   } catch (error) {
     port?.postMessage({ type: 'response', id: message.id, ok: false, error: String(error?.message ?? error) });
   }
@@ -229,14 +241,30 @@ async function onHostMessage(message) {
 
 // ---------------------------------------------------------------- pause switch
 
+/**
+ * Commands whose result an older MCP server prints `notes` from (0.11 to 0.15): the only way a note
+ * reaches an agent running one. A note on any other result goes nowhere, so it waits for one of these.
+ */
+const NOTED_COMMANDS = new Set(['navigate', 'click', 'hover', 'drag', 'type', 'press_key', 'handle_dialog', 'upload_files']);
+
+/** The result with a one-time note for an old helper, in the field an older server prints. */
+function noteOldHelper(sessionId, cmd, result) {
+  if (toldOldHelper.has(sessionId) || !NOTED_COMMANDS.has(cmd) || !helperIsOld()) return result;
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return result;
+  toldOldHelper.add(sessionId);
+  return { ...result, notes: [...(Array.isArray(result.notes) ? result.notes : []), oldHelperNote(VERSION)] };
+}
+
 function updateBadge() {
   const missing = helper === 'missing' && !paused;
-  chrome.action.setBadgeText({ text: paused ? 'OFF' : missing ? '!' : '' });
-  chrome.action.setBadgeBackgroundColor({ color: missing ? '#d97706' : '#6b7280' });
+  const old = helperIsOld() && !paused;
+  chrome.action.setBadgeText({ text: paused ? 'OFF' : missing || old ? '!' : '' });
+  chrome.action.setBadgeBackgroundColor({ color: missing || old ? '#d97706' : '#6b7280' });
   const named = profile.name ? ` in “${profile.name}”` : '';
   let title = `Tabhand is on${named}.`;
   if (paused) title = `Tabhand is paused${named}.`;
   else if (missing) title = `Tabhand needs one more step: run npx tabhand setup in ${terminal}.`;
+  else if (old) title = `Tabhand needs an update: its helper on this computer is older than the extension. Run npx tabhand@latest setup in ${terminal}, then restart your agents.`;
   // Several profiles have Tabhand: a name tells agents which is which.
   else if (!profile.name && helper === 'standby') title += ' Name this profile so agents can tell it apart.';
   chrome.action.setTitle({ title });
@@ -269,7 +297,7 @@ async function panelState() {
       tabs: tabs.map((tab) => ({ id: tab.id, windowId: tab.windowId, url: tab.url || tab.pendingUrl || '' })),
     });
   }
-  return { paused, helper, name: profile.name, version: VERSION, agents, look: chosenLook };
+  return { paused, helper, outdated: helperIsOld(), name: profile.name, version: VERSION, agents, look: chosenLook };
 }
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
