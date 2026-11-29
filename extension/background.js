@@ -1177,7 +1177,14 @@ async function printTab(tabId) {
   if (!sessionOfTab(tabId) || printing.has(tabId)) return;
   const making = (async () => {
     try {
-      const { data } = await sendNow(tabId, 'Page.printToPDF', { printBackground: true, preferCSSPageSize: true }, PRINT_MS);
+      // The agent's pointer is Tabhand's, not the page's, so it stays out of the user's PDF.
+      await setCursorHidden(tabId, true);
+      let data;
+      try {
+        ({ data } = await sendNow(tabId, 'Page.printToPDF', { printBackground: true, preferCSSPageSize: true }, PRINT_MS));
+      } finally {
+        await setCursorHidden(tabId, false);
+      }
       if (!data || data.length > MAX_PRINT_CHARS) return;
       const title = await chrome.tabs.get(tabId).then((tab) => tab.title ?? '', () => '');
       port?.postMessage({ type: 'print', tabId, title, data });

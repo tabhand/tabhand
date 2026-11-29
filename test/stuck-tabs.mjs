@@ -34,7 +34,9 @@ const server = http.createServer((request, response) => {
     page('Freezes page', `<h1>Freezes page</h1>
       <script>addEventListener('load', () => setTimeout(() => { const until = Date.now() + 10000; while (Date.now() < until); }, 1000));</script>`);
   } else if (request.url === '/print') {
-    page('Quarterly report', `<h1>Quarterly report</h1><p>Numbers for the quarter.</p><button onclick="window.print()">Print</button>`);
+    page('Quarterly report', `<h1>Quarterly report</h1><p>Numbers for the quarter.</p><button onclick="window.print()">Print</button><p id="cursor-at-print">not printed yet</p>`
+      // What the printed copy shows of Tabhand's pointer, which is Tabhand's and not the page's.
+      + `<script>addEventListener('beforeprint', () => { const c = document.querySelector('tabhand-cursor'); document.getElementById('cursor-at-print').textContent = 'cursor at print: ' + (c ? getComputedStyle(c).visibility : 'none'); });</script>`);
   } else page('Home', '<h1>Home</h1>');
 });
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -110,6 +112,8 @@ try {
   if (pdf) fs.rmSync(pdf, { force: true });
   const stillThere = record('read the page after printing', await call('browser_snapshot', { tabId: printTab }));
   check('the page still works after printing, so no print window took the tab', !stillThere.isError && /Quarterly report/.test(stillThere.text), stillThere.text.slice(0, 120));
+  const seen = /cursor at print: (\w+)/.exec(stillThere.text)?.[1];
+  check("the agent's pointer was on the page and hidden while it printed", seen === 'hidden', seen ?? stillThere.text.slice(0, 200));
   await call('browser_close_tab', { tabId: printTab });
 
   const slowest = waits.reduce((worst, one) => (one.ms > worst.ms ? one : worst), { what: 'none', ms: 0 });
