@@ -401,7 +401,7 @@ const forgetRefs = (tabId) => {
   lostFrames.delete(tabId);
 };
 
-const isForeignFrameUrl = (url) => /^(chrome|devtools|edge):/i.test(String(url ?? ''));
+const isForeignFrameUrl = (url) => /^(chrome|chrome-extension|devtools|edge|extension):/i.test(String(url ?? ''));
 const frameParentKey = (frame) => frame?.parentId ?? '';
 const topFrameId = (tabId) => loads.get(tabId)?.mainFrameId;
 
@@ -2512,7 +2512,7 @@ async function findByText(tabId, text) {
   const looked = [];
   const skipped = [];
   const seen = new Set();
-  const documents = [null, ...[...(frameSessions.get(tabId)?.values() ?? [])].filter((frame) => !frame.foreign)];
+  const documents = [null, ...(frameSessions.get(tabId)?.values() ?? [])];
   for (const session of documents) {
     const where = session ? session.url || 'a frame' : 'the page';
     if (seen.has(where)) continue;
@@ -2782,7 +2782,6 @@ async function readFrames(tabId, topNodes) {
 
   await mapIframes(null, topNodes);
   for (const frame of [...(frameSessions.get(tabId)?.values() ?? [])]) {
-    if (frame.foreign) continue;
     try {
       const { frameTree } = await send(tabId, 'Page.getFrameTree', {}, { session: frame });
       frame.loaderId = frameTree.frame.loaderId;
@@ -2804,7 +2803,6 @@ async function readFrames(tabId, topNodes) {
     byFrame.set(frameId, entry);
   };
   for (const frame of frameSessions.get(tabId)?.values() ?? []) {
-    if (frame.foreign) continue;
     const document = documents.get(frame.sessionId);
     const parentKey = frameParentKey(frame);
     if (document?.error) addEntry(parentKey, frame.frameId, { error: document.error, url: document.url });
