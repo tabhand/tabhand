@@ -14,6 +14,10 @@
 </p>
 
 <p align="center">
+  <a href="https://glama.ai/mcp/servers/tabhand/tabhand"><img src="https://glama.ai/mcp/servers/tabhand/tabhand/badges/score.svg" alt="tabhand/tabhand MCP server"></a>
+</p>
+
+<p align="center">
   <a href="https://www.npmjs.com/package/tabhand"><img src="https://img.shields.io/npm/v/tabhand?color=7c3aed&label=npm" alt="npm version"></a>
   <a href="https://chromewebstore.google.com/detail/tabhand/gcpbhianocgipfljeephofdmbpahkmei"><img src="https://img.shields.io/chrome-web-store/v/gcpbhianocgipfljeephofdmbpahkmei?color=1a73e8&label=chrome%20web%20store" alt="Chrome Web Store"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563eb" alt="MIT license"></a>
