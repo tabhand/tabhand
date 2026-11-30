@@ -60,16 +60,17 @@ const navigatedNote = (result) =>
 // knows when to reach for the user's browser and how the tools fit together.
 const INSTRUCTIONS = `Tabhand gives you the user's own Chrome, signed in to their accounts, in background tabs that never interrupt them.
 
-Use it whenever a task needs a real browser: pages behind a login (email, dashboards, admin panels, social media), web apps without an API, or checking how a site looks and behaves. Prefer it over fetching URLs directly when a page needs the user's session or runs on JavaScript.
+Use it whenever a task needs a real browser: pages behind a login (email, dashboards, admin panels), web apps without an API, or checking how a site looks and behaves. Prefer it over fetching URLs when a page needs the user's session or runs on JavaScript.
 
 How it works:
 - browser_open_tab opens a tab in your own tab group; you can only reach tabs you opened and tabs those pages open.
-- browser_snapshot reads the page and labels what you can act on with refs like e12; browser_click, browser_type, browser_hover and browser_drag take those refs. A ref only works on the page it came from, so take a new snapshot after the page changes. On long pages, pass find to read just the part you need, or interactiveOnly for only what you can act on. If something you can see has no ref, browser_click, browser_hover and browser_drag can take its text instead.
-- Controls that only appear while the pointer is over something: browser_hover it, and the snapshot it returns shows them. To reorder or move things, browser_drag one onto another.
+- browser_snapshot reads the page and labels what you can act on with refs like e12; browser_click, browser_type, browser_hover and browser_drag take those refs. A ref only works on the page it came from, so take a new snapshot after the page changes. On long pages, pass find to read just the part you need, or interactiveOnly for only what you can act on. If something has no ref, browser_click, browser_hover and browser_drag can take its text.
+- Cross-origin iframes (payment forms, share sheets, pickers, embedded editors) show their content under the Iframe node, with refs like f1e12 that the tools take as usual.
+- Controls that only show on hover: browser_hover them, and the snapshot it returns shows them. To reorder, browser_drag one onto another.
 - Prefer snapshots for reading; use browser_screenshot for visuals. On canvas apps (Figma, maps), click, drag or zoom by x/y.
-- If a page may be showing stale data (it changed elsewhere, through an API, a database or another session), browser_reload it.
+- If a page may show stale data (changed elsewhere), browser_reload it.
 - Close your tabs with browser_close_tab when you're done.
-- The user may have Tabhand in several Chrome profiles (say, work and personal), each signed in to different accounts. When they mention one, or a tool says Tabhand is paused, call browser_list_profiles, then pass the profile to browser_open_tab. If it's unclear which profile they mean, ask them.
+- The user may have Tabhand in several Chrome profiles (work and personal), each signed in differently. When they mention one, or a tool says Tabhand is paused, call browser_list_profiles, then pass the profile to browser_open_tab. If unclear, ask.
 
 You act as the user, with their accounts: ask before sending messages, posting, buying, deleting or changing settings. If a tool says Chrome isn't connected, ask the user to open Chrome and make sure the Tabhand extension is turned on.`;
 
@@ -240,7 +241,7 @@ export async function runMcpServer({ label, theme } = {}) {
 
   tool(
     'browser_snapshot',
-    'Read the page as an accessibility outline (headings, text, links, buttons, fields). Elements you can act on carry a ref like e123 for browser_click and browser_type; plain elements the page made clickable show as "clickable". A ref only works on the page it came from, so take a new snapshot after the page changes. On long pages (dashboards, admin lists), pass find or interactiveOnly to read less.',
+    'Read the page as an accessibility outline (headings, text, links, buttons, fields), including inside cross-origin iframes. Elements you can act on carry a ref like e123, or f1e123 inside a frame, for browser_click and browser_type; plain elements the page made clickable show as "clickable". A ref only works on the page it came from, so take a new snapshot after the page changes. On long pages (dashboards, admin lists), pass find or interactiveOnly to read less.',
     {
       tabId,
       find: z

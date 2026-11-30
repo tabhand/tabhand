@@ -70,7 +70,8 @@ export function narrowSnapshot(text, { find, interactiveOnly } = {}) {
   const lines = text.split('\n');
   const depthOf = (line) => line.length - line.trimStart().length;
   const needle = find?.toLowerCase();
-  const hasRef = (line) => /\[ref=e\d+\]/.test(line);
+  // A ref is e123, or f1e123 for an element inside a frame (see renderSnapshot).
+  const hasRef = (line) => /\[ref=(?:f\d+)?e\d+\]/.test(line);
   if (interactiveOnly) {
     const kept = lines.filter((line) => (hasRef(line) || /^\s*- heading /.test(line)) && (!needle || line.toLowerCase().includes(needle)));
     return kept.length ? kept.map((line) => line.trimStart()).join('\n') : needle ? `Nothing you can act on matches "${find}".` : 'Nothing on the page can be acted on.';
@@ -107,29 +108,23 @@ export function narrowSnapshot(text, { find, interactiveOnly } = {}) {
 /**
  * The page as an outline, and whether it drew anything at all: a page whose app hasn't rendered yet
  * has no lines to read, which is not the same as a page with nothing to act on.
+ *
+ * A cross-origin frame is a target of its own, so its content comes from its own accessibility
+ * tree. `frames` says which frame each Iframe node is and what to show inside it:
+ *   frameIds: Map<sessionKey, Map<backendDOMNodeId, frameId>>,
+ *   entries: Map<sessionKey, Map<frameId, entry>>,
+ * and each entry is either a frame to read ({ label, nodes, clickable, draggable, sessionKey }) or
+ * a note about one that can't be read ({ error, url }). A frame's refs carry its label (f1e123),
+ * so an element inside one is never mistaken for an element of the page around it.
  * @returns {{ outline: string, drawn: boolean }}
  */
-export function renderSnapshot(nodes, { clickable = new Set(), draggable = new Set() } = {}, narrow = {}) {
+export function renderSnapshot(nodes, { clickable = new Set(), draggable = new Set(), frames = null } = {}, narrow = {}) {
   if (!nodes?.length) return { outline: '(empty page)', drawn: false };
   // Narrowed, the whole page is read first (within reason), so a match far down still turns up.
   const narrowing = Boolean(narrow.find || narrow.interactiveOnly);
   const limit = narrowing ? 2_000_000 : MAX_CHARS;
-  const byId = new Map(nodes.map((node) => [node.nodeId, node]));
-  // Whether anything inside a node has a ref of its own: then that's what to click, and a card
-  // around it needn't be one more clickable.
-  const refInside = new Map();
-  const hasRefInside = (node) => {
-    if (!refInside.has(node.nodeId)) {
-      refInside.set(
-        node.nodeId,
-        (node.childIds ?? []).some((id) => {
-          const child = byId.get(id);
-          return child && (ACTIONABLE.has(child.role?.value) || focusable(child) || hasRefInside(child));
-        }),
-      );
-    }
-    return refInside.get(node.nodeId);
-  };
+  const frameIds = frames?.frameIds ?? new Map();
+  const frameEntries = frames?.entries ?? new Map();
   const lines = [];
   let size = 0;
   let truncated = false;
@@ -144,52 +139,92 @@ export function renderSnapshot(nodes, { clickable = new Set(), draggable = new S
     size += line.length + 1;
   };
 
-  // inRef: inside an element that already has a ref, so clicking that one does it.
-  const walk = (node, depth, parentName, inRef = false) => {
-    if (!node || truncated) return;
-    const role = node.role?.value ?? '';
-    const name = clean(node.name?.value);
-    const children = (node.childIds ?? []).map((id) => byId.get(id));
-    const pad = '  '.repeat(depth);
+  // One document: the page, or the document inside one of its frames. Its own tree and its own
+  // clickable elements, at startDepth, with refPrefix in front of every ref.
+  const renderDocument = (docNodes, { startDepth = 0, refPrefix = '', session = '', clickable, draggable } = {}) => {
+    const byId = new Map(docNodes.map((node) => [node.nodeId, node]));
+    // Whether anything inside a node has a ref of its own: then that's what to click, and a card
+    // around it needn't be one more clickable.
+    const refInside = new Map();
+    const hasRefInside = (node) => {
+      if (!refInside.has(node.nodeId)) {
+        refInside.set(
+          node.nodeId,
+          (node.childIds ?? []).some((id) => {
+            const child = byId.get(id);
+            return child && (ACTIONABLE.has(child.role?.value) || focusable(child) || hasRefInside(child));
+          }),
+        );
+      }
+      return refInside.get(node.nodeId);
+    };
 
-    // A focusable one too: without a name, the outline would pass over it as a mere wrapper.
-    const kind = clickable.has(node.backendDOMNodeId) ? 'clickable' : draggable.has(node.backendDOMNodeId) ? 'draggable' : null;
-    if (!inRef && kind && !ACTIONABLE.has(role) && role !== 'StaticText' && !hasRefInside(node)) {
-      const label = name || textInside(node, byId, 80);
-      if (label) {
-        push(`${pad}- ${kind} "${label}" [ref=e${node.backendDOMNodeId}]`);
-        for (const child of children) walk(child, depth + 1, label, true);
+    // inRef: inside an element that already has a ref, so clicking that one does it.
+    const walk = (node, depth, parentName, inRef = false) => {
+      if (!node || truncated) return;
+      const role = node.role?.value ?? '';
+      const name = clean(node.name?.value);
+      const children = (node.childIds ?? []).map((id) => byId.get(id));
+      const pad = '  '.repeat(depth);
+
+      // A focusable one too: without a name, the outline would pass over it as a mere wrapper.
+      const kind = clickable.has(node.backendDOMNodeId) ? 'clickable' : draggable.has(node.backendDOMNodeId) ? 'draggable' : null;
+      if (!inRef && kind && !ACTIONABLE.has(role) && role !== 'StaticText' && !hasRefInside(node)) {
+        const label = name || textInside(node, byId, 80);
+        if (label) {
+          push(`${pad}- ${kind} "${label}" [ref=${refPrefix}e${node.backendDOMNodeId}]`);
+          for (const child of children) walk(child, depth + 1, label, true);
+          return;
+        }
+      }
+      if (node.ignored || role === 'RootWebArea' || (TRANSPARENT.has(role) && !name)) {
+        for (const child of children) walk(child, depth, parentName, inRef);
         return;
       }
-    }
-    if (node.ignored || role === 'RootWebArea' || (TRANSPARENT.has(role) && !name)) {
-      for (const child of children) walk(child, depth, parentName, inRef);
-      return;
-    }
-    if (role === 'StaticText') {
-      if (name && !parentName.includes(name)) push(`${pad}- text: ${name}`);
-      return;
-    }
-    if ((role === 'image' || role === 'img') && !name) return;
+      if (role === 'StaticText') {
+        if (name && !parentName.includes(name)) push(`${pad}- text: ${name}`);
+        return;
+      }
+      if ((role === 'image' || role === 'img') && !name) return;
 
-    const properties = new Map((node.properties ?? []).map((p) => [p.name, p.value?.value]));
-    let line = `${pad}- ${role}${name ? ` "${name}"` : ''}`;
-    if (properties.has('level')) line += ` [level=${properties.get('level')}]`;
-    for (const state of STATES) {
-      const value = properties.get(state);
-      if (value !== undefined && value !== false && value !== 'false') line += value === true || value === 'true' ? ` [${state}]` : ` [${state}=${value}]`;
-    }
-    if (HAS_VALUE.has(role) && node.value?.value !== undefined && node.value.value !== '') {
-      line += ` value="${clean(node.value.value, 100)}"`;
-    }
-    const hasRef = Boolean(node.backendDOMNodeId && (ACTIONABLE.has(role) || properties.get('focusable') === true));
-    if (hasRef) line += ` [ref=e${node.backendDOMNodeId}]`;
-    push(line);
-    for (const child of children) walk(child, depth + 1, name, inRef || hasRef);
+      const properties = new Map((node.properties ?? []).map((p) => [p.name, p.value?.value]));
+      let line = `${pad}- ${role}${name ? ` "${name}"` : ''}`;
+      if (properties.has('level')) line += ` [level=${properties.get('level')}]`;
+      for (const state of STATES) {
+        const value = properties.get(state);
+        if (value !== undefined && value !== false && value !== 'false') line += value === true || value === 'true' ? ` [${state}]` : ` [${state}=${value}]`;
+      }
+      if (HAS_VALUE.has(role) && node.value?.value !== undefined && node.value.value !== '') {
+        line += ` value="${clean(node.value.value, 100)}"`;
+      }
+      const hasRef = Boolean(node.backendDOMNodeId && (ACTIONABLE.has(role) || properties.get('focusable') === true));
+      if (hasRef) line += ` [ref=${refPrefix}e${node.backendDOMNodeId}]`;
+      push(line);
+
+      // An Iframe node opens the document inside it, when that document is a frame of its own.
+      if (role === 'Iframe' || role === 'iframe') {
+        const frameId = frameIds.get(session)?.get(node.backendDOMNodeId);
+        const entry = frameId ? frameEntries.get(session)?.get(frameId) : null;
+        if (entry) {
+          const note = frameNote(entry);
+          if (note) {
+            push(`${pad}  (${note})`);
+          } else {
+            const started = lines.length;
+            renderDocument(entry.nodes, { startDepth: depth + 1, refPrefix: `f${entry.label}`, session: entry.sessionKey, clickable: entry.clickable, draggable: entry.draggable });
+            if (lines.length === started && !truncated) push(`${pad}  (nothing readable in this frame yet${entry.url ? `: ${entry.url}` : ''})`);
+          }
+          return;
+        }
+      }
+      for (const child of children) walk(child, depth + 1, name, inRef || hasRef);
+    };
+
+    const root = docNodes.find((node) => !node.parentId) ?? docNodes[0];
+    walk(root, startDepth, '');
   };
 
-  const root = nodes.find((node) => !node.parentId) ?? nodes[0];
-  walk(root, 0, '');
+  renderDocument(nodes, { clickable, draggable });
   const more = 'Pass find: "some text" to read just that part, or interactiveOnly: true for only what you can act on.';
   const whole = lines.join('\n');
   if (!whole) return { outline: '(no readable content)', drawn: false };
@@ -200,4 +235,11 @@ export function renderSnapshot(nodes, { clickable = new Set(), draggable = new S
   }
   if (truncated) lines.push(`… (snapshot truncated: the page is very long. ${more})`);
   return { outline: lines.join('\n'), drawn: true };
+}
+
+/** What an Iframe node says instead of a document it can't show: the reason, and the frame's URL. */
+function frameNote(entry) {
+  if (!entry.error) return null;
+  const url = entry.url ? `: ${entry.url}` : '';
+  return `${entry.error}${url}`;
 }

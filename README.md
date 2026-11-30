@@ -128,7 +128,7 @@ Windows-only code lives in `src/windows.mjs` and `extension/windows.js`. The sha
 | `browser_open_tab` | Open a background tab in the agent's tab group, optionally loading a URL, in the Chrome profile it asks for |
 | `browser_navigate` | Load a URL in one of the session's tabs |
 | `browser_reload` | Reload a tab for fresh data, optionally skipping the cache |
-| `browser_snapshot` | Read the page as an accessibility outline; actionable elements, including ones a page made clickable or draggable out of plain elements, get refs like `e123`. A ref only works on the page its snapshot came from, so take a new snapshot after the page changes. On long pages, `find` reads just the part with some text and `interactiveOnly` just what can be acted on |
+| `browser_snapshot` | Read the page as an accessibility outline, including inside cross-origin iframes; actionable elements, including ones a page made clickable or draggable out of plain elements, get refs like `e123`, or `f1e123` inside a frame. A ref only works on the page its snapshot came from, so take a new snapshot after the page changes. On long pages, `find` reads just the part with some text and `interactiveOnly` just what can be acted on |
 | `browser_click` | Click an element by ref, or by the text it shows, or a point with `x` and `y` from a screenshot (for a canvas app, which has no outline) |
 | `browser_hover` | Move the pointer over an element (by ref, text, or `x` and `y`) to reveal controls that only show on hover, and get a fresh snapshot with refs for them |
 | `browser_drag` | Drag one element onto another, by ref or text, or from `x`/`y` to `toX`/`toY`: reorder lists, move cards between columns. Works with the browser's own drag and drop and with pages that follow the mouse |
@@ -163,6 +163,7 @@ Windows-only code lives in `src/windows.mjs` and `extension/windows.js`. The sha
 - `node test/canvas-xy.mjs` runs at devicePixelRatio 2 with a full-viewport canvas page that logs every pointer and wheel event. It checks that a screenshot says its size in CSS pixels, that a click, right-click, double-click, hover and drag by `x`/`y` reach the page at those points, that zoom logs a Control wheel at the point without changing Chrome's own page zoom, that points outside the window are refused, and that the snapshot of a canvas page says to use a screenshot and `x`/`y`.
 - `node test/upload.mjs` checks that files reach a page byte for byte, through a file field or a button's file picker, including files over Chrome's 1 MB message cap.
 - `node test/foreign-frames.mjs` checks that an agent gets through pages where a password manager's autofill menu pops up, using a stand-in extension.
+- `node test/cross-origin-frames.mjs` serves a page and its iframe from two sites, so Chrome runs the frame out of process. It checks that the frame's content appears under its Iframe node with refs of its own, that hovering, clicking (by ref and by text), typing, pressing a key, uploading and opening a file picker work inside it, that a nested same-origin iframe still reads as a frame node, and that a ref from before the frame navigated is refused.
 - `npm run test:smoke` runs a short check against the Chrome you have open.
 - `node test/live.mjs --profile Dia --app Dia` runs every tool in a real browser profile you have Tabhand in (Dia, Brave, Edge or a Chrome profile), through your install: two agents at once on a local test page, checking that their tabs stay apart and that the browser never comes to the front.
 - `node test/cursor-presence.mjs` checks the cursor and tab badge show before the first action, survive page loads, and leave when the agent is done.
@@ -177,7 +178,7 @@ Windows-only code lives in `src/windows.mjs` and `extension/windows.js`. The sha
 - Per-site approval: agents ask before using a site for the first time
 - Confirmation before sending, buying or deleting
 - Logins filled from your password manager without the AI seeing the password
-- Downloads and iframes
+- Downloads
 - Linux
 
 ## License

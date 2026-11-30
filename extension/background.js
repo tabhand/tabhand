@@ -367,21 +367,85 @@ const noteIssue = (issue) => {
 /** tabId -> main-frame load counters, used to wait for navigations (including ones a click starts) */
 const loads = new Map();
 /**
- * tabId -> the refs (DOM backend node ids) its snapshots handed out for the current document, and
- * that document's loader, to tell on a re-attach whether the page is still the same one. Chrome
- * gives the same ids to a new document's elements, so a ref from before would quietly name
- * whatever has that id now; see refToNodeId.
+ * tabId -> the refs (DOM backend node ids) its snapshots handed out, and the document each belongs
+ * to, to tell on a re-attach whether the page is still the same one. Chrome gives the same ids to a
+ * new document's elements, so a ref from before would quietly name whatever has that id now; see
+ * refTarget. A ref is e123 in the page, or f1e123 in its first cross-origin frame, so a frame's ids
+ * never stand for elements of the page around it.
  */
 const snapshotRefs = new Map();
 
-/** Drops a tab's refs: its document changed, or it's gone. */
-const forgetRefs = (tabId) => snapshotRefs.delete(tabId);
+/**
+ * tabId -> the cross-origin frames Tabhand has a debugger session in, by Chrome's child session id.
+ * Such a frame is a target of its own (an OOPIF), so its document needs commands of its own. Each
+ * record is { sessionId, frameId, parentId, url, loaderId, owner? }.
+ */
+const frameSessions = new Map();
+/** tabId -> other extensions' frames in the page, by frame id. Chrome won't let Tabhand touch those. */
+const foreignFrames = new Map();
+/** tabId -> a frame that has gone, by frame id, so its Iframe node can say so instead of staying bare. */
+const lostFrames = new Map();
+/**
+ * tabId -> the f1, f2, ... label a snapshot gives each frame, and the next one. A label stays with
+ * its frame for the life of the page's document, so refs from two snapshots never disagree.
+ */
+const frameLabels = new Map();
+
+/** Drops a tab's refs: its document changed, or it's gone. A fresh snapshot gives new ones, and a
+ * fresh attach gives the frames their labels again. */
+const forgetRefs = (tabId) => {
+  snapshotRefs.delete(tabId);
+  frameLabels.delete(tabId);
+  // Notes about frames of the old document mean nothing now; the next snapshot records the new ones.
+  foreignFrames.delete(tabId);
+  lostFrames.delete(tabId);
+};
+
+const isForeignFrameUrl = (url) => /^(chrome|devtools|edge):/i.test(String(url ?? ''));
+const frameParentKey = (frame) => frame?.parentId ?? '';
+const topFrameId = (tabId) => loads.get(tabId)?.mainFrameId;
+
+function frameBySession(tabId, sessionId) {
+  return frameSessions.get(tabId)?.get(sessionId) ?? null;
+}
+
+function frameByFrameId(tabId, frameId) {
+  for (const frame of frameSessions.get(tabId)?.values() ?? []) if (frame.frameId === frameId) return frame;
+  return null;
+}
+
+/** The f1, f2, ... a snapshot calls this frame, kept for as long as the page's document. */
+function frameLabel(tabId, frameId) {
+  let entry = frameLabels.get(tabId);
+  if (!entry) frameLabels.set(tabId, (entry = { byId: new Map(), next: 0 }));
+  if (!entry.byId.has(frameId)) entry.byId.set(frameId, ++entry.next);
+  return entry.byId.get(frameId);
+}
 
 /** Adds the refs an outline gives the agent to its tab's set for the document with this loader. */
-function rememberRefs(tabId, loaderId, outline) {
+function rememberRefs(tabId, loaderId, outline, frames) {
   let entry = snapshotRefs.get(tabId);
-  if (entry?.loaderId !== loaderId) snapshotRefs.set(tabId, (entry = { loaderId, refs: new Set() }));
-  for (const [, id] of outline.matchAll(/\[ref=e(\d+)\]/g)) entry.refs.add(Number(id));
+  if (entry?.loaderId !== loaderId) snapshotRefs.set(tabId, (entry = { loaderId, refs: new Map() }));
+  for (const [, label, id] of outline.matchAll(/\[ref=(?:f(\d+))?e(\d+)\]/g)) {
+    const ref = label ? `f${label}e${id}` : `e${id}`;
+    const where = label ? frames?.get(Number(label)) : null;
+    if (label && !where) continue;
+    entry.refs.set(ref, { nodeId: Number(id), frameId: where?.frameId ?? null, loaderId: where?.loaderId ?? null });
+  }
+}
+
+/** Drops the frame sessions of a tab (its debugger let go, or the page is gone). Labels stay, so a
+ * re-attach to the same document keeps the refs working. */
+function forgetFrameSessions(tabId) {
+  frameSessions.delete(tabId);
+  foreignFrames.delete(tabId);
+}
+
+/** Everything Tabhand knows about a tab's frames, once the tab itself is gone. */
+function forgetFrameState(tabId) {
+  forgetFrameSessions(tabId);
+  lostFrames.delete(tabId);
+  frameLabels.delete(tabId);
 }
 
 /** tabId -> last time an agent used it. Idle tabs are detached so Chrome's debugging bar goes away. */
@@ -427,20 +491,92 @@ function waitForEvent(tabId, method, timeoutMs) {
   });
 }
 
+/**
+ * A frame of its own joined the page. Chrome auto-attached to it (Target.setAutoAttach), and a
+ * cross-origin frame is a target of its own, so its document is only reachable from this session.
+ * It is told to attach its own out-of-process children, since auto-attach is not recursive. Frames
+ * of other extensions are left alone: Chrome refuses to let one extension debug another's.
+ */
+function onFrameAttached(source, { sessionId, targetInfo }) {
+  const tabId = source.tabId;
+  if (tabId === undefined || !sessionId || targetInfo?.type !== 'iframe') return;
+  const parentId = source.sessionId;
+  const frameId = targetInfo.targetId;
+  if (isForeignFrameUrl(targetInfo.url)) {
+    rememberForeignFrame(tabId, { frameId, url: targetInfo.url, parentId });
+    return;
+  }
+  const known = frameSessions.get(tabId);
+  for (const [id, frame] of known ?? []) if (frame.frameId === frameId && id !== sessionId) known.delete(id);
+  lostFrames.get(tabId)?.delete(frameId);
+  let frames = frameSessions.get(tabId);
+  if (!frames) frameSessions.set(tabId, (frames = new Map()));
+  const frame = { sessionId, frameId, parentId, url: targetInfo.url || '', loaderId: null, pageLoaderId: loads.get(tabId)?.loaderId };
+  frames.set(sessionId, frame);
+  // A cross-origin frame inside this one is only auto-attached once this session asks for it.
+  send(tabId, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, { session: frame }).catch(() => {});
+}
+
+/** One of the page's frame sessions went away: the frame navigated into this process, or was removed. */
+function onFrameDetached(tabId, { sessionId, targetId }) {
+  const frames = frameSessions.get(tabId);
+  const frame = sessionId ? frames?.get(sessionId) : null;
+  if (frame) {
+    for (const child of [...(frames?.values() ?? [])]) {
+      if (child.parentId === sessionId) onFrameDetached(tabId, { sessionId: child.sessionId });
+    }
+    frames.delete(sessionId);
+    // A frame that goes while its page stays is one the next snapshot can't show; say so instead
+    // of leaving a bare node. If the whole page changed, its frames are not worth a note.
+    if (frame.pageLoaderId === loads.get(tabId)?.loaderId) {
+      let lost = lostFrames.get(tabId);
+      if (!lost) lostFrames.set(tabId, (lost = new Map()));
+      lost.set(frame.frameId, { ...frame, sessionId: null });
+    }
+    return;
+  }
+  if (targetId) {
+    const foreign = foreignFrames.get(tabId);
+    foreign?.delete(targetId);
+  }
+}
+
+/** A frame's URL changed, or it was still about:blank when it joined. */
+function onFrameInfoChanged(tabId, targetInfo) {
+  if (targetInfo?.type !== 'iframe') return;
+  const frame = frameByFrameId(tabId, targetInfo.targetId);
+  if (frame) frame.url = targetInfo.url || frame.url;
+  const foreign = foreignFrames.get(tabId)?.get(targetInfo.targetId);
+  if (foreign) foreign.url = targetInfo.url || foreign.url;
+}
+
+function rememberForeignFrame(tabId, frame) {
+  let frames = foreignFrames.get(tabId);
+  if (!frames) foreignFrames.set(tabId, (frames = new Map()));
+  frames.set(frame.frameId, frame);
+}
+
 chrome.debugger.onEvent.addListener((source, method, params) => {
+  // Frames of their own (OOPIFs) have sessions, and their events are not the page's; the few that
+  // matter are kept here and the rest stay out of the page's own handling.
+  if (method === 'Target.attachedToTarget') return onFrameAttached(source, params);
+  if (method === 'Target.detachedFromTarget') return onFrameDetached(source.tabId, params);
+  if (method === 'Target.targetInfoChanged') return onFrameInfoChanged(source.tabId, params?.targetInfo);
   for (const waiter of eventWaiters) {
     if (waiter.tabId === source.tabId && waiter.method === method) {
       eventWaiters.delete(waiter);
-      waiter.resolve(params);
+      waiter.resolve({ ...params, sessionId: source.sessionId });
     }
   }
-  // A window opened blank is matched by timing (see agentOpener), so it only counts after a click:
-  // Chrome blocks the others anyway.
+  // A dialog in a frame blocks the whole page too, and is answered in the frame's session.
+  if (method === 'Page.javascriptDialogOpening') void onDialog(source.tabId, params, source.sessionId);
+  if (method === 'Page.javascriptDialogClosed') dialogs.delete(source.tabId);
   if (method === 'Page.windowOpen' && (params.url !== 'about:blank' || params.userGesture)) {
+    // A window opened blank is matched by timing (see agentOpener), so it only counts after a
+    // click: Chrome blocks the others anyway.
     expectedOpens.push({ openerTabId: source.tabId, url: params.url, at: Date.now() });
   }
-  if (method === 'Page.javascriptDialogOpening') void onDialog(source.tabId, params);
-  if (method === 'Page.javascriptDialogClosed') dialogs.delete(source.tabId);
+  if (source.sessionId && frameBySession(source.tabId, source.sessionId)) return;
   // While a drag is being made (see dragFrom), Chrome hands over the drag it would start natively.
   if (method === 'Input.dragIntercepted') interceptedDrags.set(source.tabId, params.data);
   // A new page has no cursor yet: put it back where the agent left it.
@@ -475,6 +611,7 @@ function onDebuggerDetach(source, reason) {
   attached.delete(tabId);
   loads.delete(tabId);
   cursorWorlds.delete(tabId);
+  forgetFrameSessions(tabId);
   if (reason === 'canceled_by_user') {
     // Chrome takes its debugging bar away on its own too, such as when another Chrome profile
     // attaches Tabhand to a tab, so this is not a stop button: let go of the tab and take it back
@@ -504,23 +641,24 @@ const dialogWaiters = new Set();
  * leaving a page is what the agent asked for, so those are closed right away. A confirm or a prompt
  * is the agent's call: the step that opened it returns, and the agent answers with handle_dialog.
  */
-async function onDialog(tabId, { type, message, defaultPrompt }) {
+async function onDialog(tabId, { type, message, defaultPrompt }, sessionId = null) {
   if (!sessionOfTab(tabId)) return;
   const text = String(message ?? '').slice(0, 500);
+  const session = sessionId ? frameBySession(tabId, sessionId) : null;
   if (type === 'alert' || type === 'beforeunload') {
     const note = type === 'alert' ? `The page showed an alert, which Tabhand closed: "${text}"` : 'The page asked whether to leave it, and Tabhand left.';
     dialogNotes.set(tabId, [...(dialogNotes.get(tabId) ?? []), note]);
-    await sendNow(tabId, 'Page.handleJavaScriptDialog', { accept: true }).catch(() => {});
+    await sendNow(tabId, 'Page.handleJavaScriptDialog', { accept: true }, WATCHDOG_MS, session).catch(() => {});
     return;
   }
   if (!helperAnswersDialogs) {
     // An older helper has no way to pass the question on to the agent: answer Cancel and say so.
     const note = `The page asked "${text}" in a ${type} dialog, and Tabhand answered Cancel. Run \`npx tabhand@latest setup\` to let agents answer dialogs.`;
     dialogNotes.set(tabId, [...(dialogNotes.get(tabId) ?? []), note]);
-    await sendNow(tabId, 'Page.handleJavaScriptDialog', { accept: false }).catch(() => {});
+    await sendNow(tabId, 'Page.handleJavaScriptDialog', { accept: false }, WATCHDOG_MS, session).catch(() => {});
     return;
   }
-  dialogs.set(tabId, { type, message: text, defaultPrompt: String(defaultPrompt ?? '') });
+  dialogs.set(tabId, { type, message: text, defaultPrompt: String(defaultPrompt ?? ''), sessionId: session?.sessionId ?? null });
   for (const waiter of dialogWaiters) if (waiter.tabId === tabId) waiter.resolve();
 }
 
@@ -702,6 +840,7 @@ async function forgetTab(tabId) {
   cursorPos.delete(tabId);
   badged.delete(tabId);
   forgetRefs(tabId);
+  forgetFrameState(tabId);
   await ready;
   let changed = false;
   for (const session of Object.values(sessions)) {
@@ -750,17 +889,18 @@ function answeredWithin(work, ms) {
 
 /**
  * Sends a debugger command, getting past other extensions' frames (see pastForeignFrames). patient:
- * the command may take as long as the page's own work does (a navigation, a big upload).
+ * the command may take as long as the page's own work does (a navigation, a big upload). session:
+ * a cross-origin frame's own session, for a command about the document inside it.
  */
-async function send(tabId, method, params = {}, { patient = false } = {}) {
+async function send(tabId, method, params = {}, { patient = false, session = null } = {}) {
   // A tab that stopped answering gets one short try on every step, so a page that recovered works
   // again, and one that's still stuck costs seconds instead of the whole watchdog.
   if (stuckTabs.has(tabId)) await probeTab(tabId);
   const dropsBefore = drops.get(tabId)?.count ?? 0;
   try {
-    return await sendNow(tabId, method, params, patient ? 0 : WATCHDOG_MS);
+    return await sendNow(tabId, method, params, patient ? 0 : WATCHDOG_MS, session);
   } catch (error) {
-    if (error instanceof Hung) return retryStuck(tabId, method, params);
+    if (error instanceof Hung) return retryStuck(tabId, method, params, session);
     // The debugger got knocked off mid-step: a password manager's menu appeared, most likely
     // because the step before focused a text field. Get back on, then send the command again if
     // it never went out or is harmless to repeat.
@@ -772,12 +912,13 @@ async function send(tabId, method, params = {}, { patient = false } = {}) {
     if (drop?.reason !== 'target_closed' || !sessionOfTab(tabId) || tooManyReattaches(tabId)) throw error;
     await attach(tabId);
     if (!unsent && !repeatable(method, params)) throw new Interrupted();
-    return sendNow(tabId, method, params);
+    return sendNow(tabId, method, params, WATCHDOG_MS, session);
   }
 }
 
-const sendNow = async (tabId, method, params, ms = WATCHDOG_MS) => {
-  const work = pastForeignFrames(tabId, () => chrome.debugger.sendCommand({ tabId }, method, params));
+const sendNow = async (tabId, method, params, ms = WATCHDOG_MS, session = null) => {
+  const target = session ? { tabId, sessionId: session.sessionId } : { tabId };
+  const work = pastForeignFrames(tabId, () => chrome.debugger.sendCommand(target, method, params));
   if (!ms) return work;
   const answer = await answeredWithin(work, ms);
   if (answer === null) throw new Hung();
@@ -830,14 +971,14 @@ async function waitForAnswer(tabId, { loading = false } = {}) {
 }
 
 /** A step whose page stopped answering: a fresh attachment gets past it, and the step runs once more. */
-async function retryStuck(tabId, method, params) {
+async function retryStuck(tabId, method, params, session = null) {
   noteIssue({ kind: 'stuck', tabId, method });
   // With the cursor left where it is: talking to the page to fade it out is what hangs here.
   await detach(tabId, { keepCursor: true });
   await attach(tabId);
   if (!repeatable(method, params)) throw new Interrupted();
   try {
-    const answer = await sendNow(tabId, method, params, STUCK_PROBE_MS);
+    const answer = await sendNow(tabId, method, params, STUCK_PROBE_MS, session);
     stuckTabs.delete(tabId);
     return answer;
   } catch (error) {
@@ -930,6 +1071,10 @@ async function attachNow(tabId) {
   try {
     // sendNow, not send: send recovers from drops by attaching, which would wait on this.
     await sendNow(tabId, 'Page.enable', {}, ATTACH_MS);
+    // A cross-origin frame is a target of its own, so its content only exists in a child session.
+    // Chrome attaches them as they join, and each frame is told to attach its own children.
+    forgetFrameSessions(tabId);
+    await sendNow(tabId, 'Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, ATTACH_MS);
     // A page in an agent's tab never gets Chrome's print window, which would freeze the tab.
     await installPrint(tabId);
     const { frameTree } = await sendNow(tabId, 'Page.getFrameTree', {}, ATTACH_MS);
@@ -946,6 +1091,8 @@ async function attachNow(tabId) {
       interactive: 0,
       sameDocument: 0,
     });
+    // Frames that attached before the loader was known still belong to this document.
+    for (const frame of frameSessions.get(tabId)?.values() ?? []) frame.pageLoaderId ??= loaderId;
     // Pages behave as if focused and keep rendering while the tab stays in the background (except in
     // quiet tabs, see there).
     if (!quietTabs.has(tabId)) await sendNow(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true }, ATTACH_MS);
@@ -1079,6 +1226,7 @@ async function detach(tabId, { keepCursor = false } = {}) {
   attached.delete(tabId);
   loads.delete(tabId);
   cursorWorlds.delete(tabId);
+  forgetFrameSessions(tabId);
   try {
     await pastForeignFrames(tabId, () => chrome.debugger.detach({ tabId }));
   } catch {}
@@ -1344,22 +1492,22 @@ async function showCursor(tabId, sessionId, x, y, { click = false, animate } = {
  * dropdown option, pressing a key), so the user sees where it happens. Only for show: a cursor that
  * can't get there never stops the step.
  */
-async function cursorOnto(tabId, sessionId, backendNodeId, { click = false } = {}) {
-  if (!backendNodeId) return;
+async function cursorOnto(tabId, sessionId, target, { click = false } = {}) {
+  if (!target) return;
   try {
-    const { x, y } = await elementCenter(tabId, backendNodeId);
+    const { x, y } = await elementCenter(tabId, target);
     await showCursor(tabId, sessionId, x, y, { click });
   } catch {}
 }
 
 /** The backend node id of the element a page expression or function (called on objectId) gives. */
-async function elementFrom(tabId, { expression, objectId, functionDeclaration }) {
+async function elementFrom(tabId, { expression, objectId, functionDeclaration }, session = null) {
   try {
     const { result } = objectId
-      ? await send(tabId, 'Runtime.callFunctionOn', { objectId, functionDeclaration })
-      : await send(tabId, 'Runtime.evaluate', { expression });
+      ? await send(tabId, 'Runtime.callFunctionOn', { objectId, functionDeclaration }, { session })
+      : await send(tabId, 'Runtime.evaluate', { expression }, { session });
     if (!result?.objectId) return null;
-    const { node } = await send(tabId, 'DOM.describeNode', { objectId: result.objectId });
+    const { node } = await send(tabId, 'DOM.describeNode', { objectId: result.objectId }, { session });
     return node.backendNodeId ?? null;
   } catch {
     return null;
@@ -1373,11 +1521,29 @@ const FOCUSED_ELEMENT = `(() => {
   return element && element !== document.body && element !== document.documentElement ? element : null;
 })()`;
 
+/**
+ * The focused element, in whichever frame of the page holds it. A cross-origin frame reports the
+ * iframe itself as the page's focused element, so the search moves into that frame's own document.
+ */
+async function focusedTarget(tabId) {
+  let session = null;
+  for (;;) {
+    const nodeId = await elementFrom(tabId, { expression: FOCUSED_ELEMENT }, session);
+    if (!nodeId) return null;
+    const target = { nodeId, session };
+    const { node } = await send(tabId, 'DOM.describeNode', { backendNodeId: nodeId }, { session }).catch(() => ({ node: {} }));
+    const frame = node.frameId ? frameByFrameId(tabId, node.frameId) : null;
+    if (!frame) return target;
+    session = frame;
+  }
+}
+
 /** The dropdown an option belongs to, which is where the cursor goes to choose it. */
-async function dropdownOf(tabId, backendNodeId) {
+async function dropdownOf(tabId, target) {
   try {
-    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId });
-    return await elementFrom(tabId, { objectId: object.objectId, functionDeclaration: 'function () { return this.closest("select"); }' });
+    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: target.nodeId }, { session: target.session });
+    const nodeId = await elementFrom(tabId, { objectId: object.objectId, functionDeclaration: 'function () { return this.closest("select"); }' }, target.session);
+    return nodeId ? { nodeId, session: target.session } : null;
   } catch {
     return null;
   }
@@ -1396,7 +1562,7 @@ async function setTyping(tabId, typing) {
  * character goes in as a real key press: some pages only read a field when a key goes up, and would
  * otherwise keep what the field held before.
  */
-async function insertText(tabId, text) {
+async function insertText(tabId, text, session = null) {
   const characters = [...text];
   const last = /^[^\r\n\t]$/u.test(characters.at(-1) ?? '') ? characters.pop() : '';
   const slow = (await watched(tabId)) && text.length <= 400;
@@ -1404,10 +1570,10 @@ async function insertText(tabId, text) {
   try {
     const chunk = slow ? Math.max(1, Math.ceil(characters.length / 45)) : characters.length;
     for (let i = 0; i < characters.length; i += chunk) {
-      await insertChunk(tabId, characters.slice(i, i + chunk).join(''));
+      await insertChunk(tabId, characters.slice(i, i + chunk).join(''), { session });
       if (slow) await sleep(28);
     }
-    if (last) await insertChunk(tabId, last, { asKey: true });
+    if (last) await insertChunk(tabId, last, { asKey: true, session });
   } finally {
     if (slow) await setTyping(tabId, false);
   }
@@ -1432,9 +1598,9 @@ const ELEMENT_FIELD = `function () { return { text: String(this.value ?? this.te
 
 /** A note for the agent when the field doesn't hold what it typed: the page trimmed, reformatted or
  * refused it. */
-async function typedNotes(tabId, typed) {
+async function typedNotes(tabId, typed, session = null) {
   try {
-    const { result } = await send(tabId, 'Runtime.evaluate', { expression: FOCUSED_FIELD, returnByValue: true });
+    const { result } = await send(tabId, 'Runtime.evaluate', { expression: FOCUSED_FIELD, returnByValue: true }, { session });
     const { text, password } = result.value;
     // Fields drop line breaks, and rich editors keep spaces as non-breaking ones.
     const plain = (value) => value.replace(/\u00a0/g, ' ').replace(/[\r\n]+/g, '');
@@ -1463,14 +1629,14 @@ async function typeKey(tabId, character) {
 
 /** Types into the focused field; if a password manager's menu cuts it short, types it again only
  * if it didn't land. */
-async function insertChunk(tabId, text, { asKey = false } = {}) {
-  const before = await send(tabId, 'Runtime.evaluate', { expression: FOCUSED_TEXT, returnByValue: true }).catch(() => null);
+async function insertChunk(tabId, text, { asKey = false, session = null } = {}) {
+  const before = await send(tabId, 'Runtime.evaluate', { expression: FOCUSED_TEXT, returnByValue: true }, { session }).catch(() => null);
   try {
     if (asKey) await typeKey(tabId, text);
     else await send(tabId, 'Input.insertText', { text });
   } catch (error) {
     if (!(error instanceof Interrupted) || !before) throw error;
-    const after = await send(tabId, 'Runtime.evaluate', { expression: FOCUSED_TEXT, returnByValue: true });
+    const after = await send(tabId, 'Runtime.evaluate', { expression: FOCUSED_TEXT, returnByValue: true }, { session });
     if (after.result.value === before.result.value) await send(tabId, 'Input.insertText', { text });
   }
 }
@@ -1709,9 +1875,9 @@ const backgroundTabModifier = chrome.runtime.getPlatformInfo().then(({ os }) => 
  * Where the element's link goes, when clicking it would follow the link into a new tab or window
  * (target=_blank and the like); null otherwise. Links that download are left to the click.
  */
-async function newTabLink(tabId, backendNodeId) {
+async function newTabLink(tabId, target) {
   try {
-    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId });
+    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: target.nodeId }, { session: target.session });
     const { result } = await send(tabId, 'Runtime.callFunctionOn', {
       objectId: object.objectId,
       returnByValue: true,
@@ -1721,7 +1887,7 @@ async function newTabLink(tabId, backendNodeId) {
         const target = (link.getAttribute('target') || document.querySelector('base[target]')?.getAttribute('target') || '').toLowerCase();
         return target !== '' && !['_self', '_parent', '_top'].includes(target) ? link.href : null;
       }`,
-    });
+    }, { session: target.session });
     return typeof result.value === 'string' ? result.value : null;
   } catch {
     return null;
@@ -1786,21 +1952,27 @@ const interceptedDrags = new Map();
 
 /**
  * The element a ref or some text points at, for steps that act on one (hover, drag). Notes say so
- * when the text matched several elements and the first was used.
+ * when the text matched several elements and the first was used, or when it was inside a frame.
  */
 async function targetElement(tabId, { ref, text }, verb, notes) {
   if ((ref === undefined || ref === null || ref === '') && text) {
-    const found = await elementByText(tabId, String(text));
+    const found = await findByText(tabId, String(text));
+    if (!found.target) {
+      const looked = found.searched.length ? `Searched ${found.searched.join(', ')}` : 'Nothing could be searched';
+      const missed = found.skipped.length ? `, but couldn't search ${found.skipped.join(', ')}` : '';
+      throw new Error(`No element on the page shows "${text}". ${looked}${missed}. Take a new browser_snapshot to check the wording.`);
+    }
     if (found.count > 1) notes.push(`${found.count} elements show "${text}"; this ${verb} the first. To use another, give more of its text, or its ref from browser_snapshot.`);
-    return found.backendNodeId;
+    if (found.target.session) notes.push(`"${text}" is inside a frame (${found.target.session.url}); the step worked there.`);
+    return found.target;
   }
-  return refToNodeId(tabId, ref);
+  return refTarget(tabId, ref);
 }
 
 /** What to call an element when telling the agent about it: its label, or the text it shows. */
-async function nameOf(tabId, backendNodeId, fallback) {
+async function nameOf(tabId, target, fallback) {
   try {
-    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId });
+    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: target.nodeId }, { session: target.session });
     const { result } = await send(tabId, 'Runtime.callFunctionOn', {
       objectId: object.objectId,
       returnByValue: true,
@@ -1808,7 +1980,7 @@ async function nameOf(tabId, backendNodeId, fallback) {
         const text = this.getAttribute?.('aria-label') || this.innerText || this.textContent || this.getAttribute?.('alt') || this.value || '';
         return String(text).replace(/\\s+/g, ' ').trim().slice(0, 60);
       }`,
-    });
+    }, { session: target.session });
     return result.value || fallback || '';
   } catch {
     return fallback || '';
@@ -1816,9 +1988,9 @@ async function nameOf(tabId, backendNodeId, fallback) {
 }
 
 /** Where an element sits among its siblings, to tell afterwards whether a drag moved it. */
-async function placeOf(tabId, backendNodeId) {
+async function placeOf(tabId, target) {
   try {
-    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId });
+    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: target.nodeId }, { session: target.session });
     const { result } = await send(tabId, 'Runtime.callFunctionOn', {
       objectId: object.objectId,
       returnByValue: true,
@@ -1829,7 +2001,7 @@ async function placeOf(tabId, backendNodeId) {
         const parent = item.parentElement;
         return { connected: this.isConnected, index: parent ? [...parent.children].indexOf(item) : -1, count: parent ? parent.children.length : 0 };
       }`,
-    });
+    }, { session: target.session });
     return result.value;
   } catch {
     return null;
@@ -1867,12 +2039,57 @@ const SCROLL_BOX = `function () {
   return null;
 }`;
 
+/** Runs on an iframe: where the document inside it starts, in the parent's viewport. */
+const FRAME_OFFSET = `function () {
+  const box = this.getBoundingClientRect();
+  const style = getComputedStyle(this);
+  return { x: box.left + parseFloat(style.borderLeftWidth) + parseFloat(style.paddingLeft), y: box.top + parseFloat(style.borderTopWidth) + parseFloat(style.paddingTop) };
+}`;
+
+/** The element in its parent document that hosts a frame. */
+async function frameOwner(tabId, frame) {
+  if (!frame.owner) {
+    const parent = frame.parentId ? frameBySession(tabId, frame.parentId) : null;
+    const { backendNodeId } = await send(tabId, 'DOM.getFrameOwner', { frameId: frame.frameId }, { session: parent });
+    frame.owner = { nodeId: backendNodeId, session: parent };
+  }
+  return frame.owner;
+}
+
+/** Adds the place of each frame around a point inside it, up to the page's own viewport. */
+async function toTop(tabId, session, point) {
+  let { x, y } = point;
+  for (let frame = session; frame; frame = frame.parentId ? frameBySession(tabId, frame.parentId) : null) {
+    const owner = await frameOwner(tabId, frame);
+    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: owner.nodeId }, { session: owner.session });
+    const { result } = await send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: FRAME_OFFSET, returnByValue: true }, { session: owner.session });
+    x += result.value.x;
+    y += result.value.y;
+  }
+  return { x, y };
+}
+
+/** Scrolls the frames around a session into the page's view, so their content can be reached. */
+async function bringFramesIntoView(tabId, session) {
+  for (let frame = session; frame; frame = frame.parentId ? frameBySession(tabId, frame.parentId) : null) {
+    try {
+      const owner = await frameOwner(tabId, frame);
+      await send(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: owner.nodeId }, { session: owner.session });
+    } catch {}
+  }
+}
+
 /** The part of the screen an element scrolls in: its scrolling box where it is on screen, else the whole view. */
-async function scrollAreaOf(tabId, backendNodeId, view) {
+async function scrollAreaOf(tabId, target, view) {
   let box = null;
   try {
-    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId });
-    ({ result: { value: box } } = await send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: SCROLL_BOX, returnByValue: true }));
+    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: target.nodeId }, { session: target.session });
+    ({ result: { value: box } } = await send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: SCROLL_BOX, returnByValue: true }, { session: target.session }));
+    if (box && target.session) {
+      const topLeft = await toTop(tabId, target.session, { x: box.left, y: box.top });
+      const bottomRight = await toTop(tabId, target.session, { x: box.right, y: box.bottom });
+      box = { left: topLeft.x, top: topLeft.y, right: bottomRight.x, bottom: bottomRight.y };
+    }
   } catch {}
   box ??= { left: 0, top: 0, right: view.width, bottom: view.height };
   return { left: Math.max(0, box.left), top: Math.max(0, box.top), right: Math.min(view.width, box.right), bottom: Math.min(view.height, box.bottom) };
@@ -1895,6 +2112,7 @@ async function scrollAreaOf(tabId, backendNodeId, view) {
 async function dragFrom(tabId, from, destination, { paceMs = 16, holdMs = 300, onGlide } = {}) {
   const STEPS = 12;
   const group = 'tabhand-drag';
+  const targetSession = destination?.nodeId ? destination.session : null;
   interceptedDrags.delete(tabId);
   await send(tabId, 'Input.setInterceptDrags', { enabled: true });
   let native = null;
@@ -1914,17 +2132,24 @@ async function dragFrom(tabId, from, destination, { paceMs = 16, holdMs = 300, o
   };
   try {
     let look;
-    if (destination && typeof destination === 'object') {
+    let view;
+    if (destination && typeof destination === 'object' && !destination.nodeId) {
       // A point on screen, already checked against the window: it shows wherever it is.
       look = async () => ({ ...destination, shows: true });
     } else {
-      const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: destination, objectGroup: group });
-      /** The destination now: its centre and whether it shows there (see LOOK_AT). */
-      look = () =>
-        send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: LOOK_AT, returnByValue: true }).then(
+      await bringFramesIntoView(tabId, destination.session);
+      view = await viewportLook(tabId);
+      const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: destination.nodeId, objectGroup: group }, { session: destination.session });
+      /** The destination now: its centre and whether it shows there (see LOOK_AT), in page coordinates. */
+      look = async () => {
+        const seen = await send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: LOOK_AT, returnByValue: true }, { session: destination.session }).then(
           (reply) => reply.result.value,
           () => null,
         );
+        if (!seen) return null;
+        const at = destination.session ? await toTop(tabId, destination.session, seen) : seen;
+        return { ...at, shows: seen.shows && at.x >= 0 && at.y >= 0 && at.x <= view.width && at.y <= view.height };
+      };
       if (!(await look())) throw new Error('The element to drop on is not visible on the page. Take a new browser_snapshot.');
     }
     await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', ...last });
@@ -2028,7 +2253,7 @@ async function dragFrom(tabId, from, destination, { paceMs = 16, holdMs = 300, o
     // Always let go of the button and give the browser its own drags back, whatever went wrong.
     await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', ...last, button: 'left', buttons: 0, clickCount: 1 }).catch(() => {});
     await send(tabId, 'Input.setInterceptDrags', { enabled: false }).catch(() => {});
-    send(tabId, 'Runtime.releaseObjectGroup', { objectGroup: group }).catch(() => {});
+    send(tabId, 'Runtime.releaseObjectGroup', { objectGroup: group }, { session: targetSession }).catch(() => {});
     interceptedDrags.delete(tabId);
   }
   return { native: Boolean(native), reached };
@@ -2037,28 +2262,36 @@ async function dragFrom(tabId, from, destination, { paceMs = 16, holdMs = 300, o
 /** uploadId -> the session sending it and each file's base64 pieces, until upload_files */
 const uploads = new Map();
 
-async function isFileField(tabId, backendNodeId) {
-  const { node } = await send(tabId, 'DOM.describeNode', { backendNodeId });
+async function isFileField(tabId, target) {
+  const { node } = await send(tabId, 'DOM.describeNode', { backendNodeId: target.nodeId }, { session: target.session });
   const attributes = node.attributes ?? [];
   const type = attributes[attributes.indexOf('type') + 1];
   return node.nodeName === 'INPUT' && attributes.includes('type') && type?.toLowerCase() === 'file';
 }
 
 /** Clicks something that opens a file picker, with the picker intercepted; returns its field. */
-async function fileFieldFromPicker(tabId, sessionId, backendNodeId) {
-  await send(tabId, 'Page.setInterceptFileChooserDialog', { enabled: true });
+async function fileFieldFromPicker(tabId, sessionId, target) {
+  const sessions = target.session ? [null, target.session] : [null];
+  for (const session of sessions) {
+    // A frame's Page domain has to be on before it will intercept its own file chooser.
+    if (session) await send(tabId, 'Page.enable', {}, { session });
+    await send(tabId, 'Page.setInterceptFileChooserDialog', { enabled: true }, { session });
+  }
   try {
     const opened = waitForEvent(tabId, 'Page.fileChooserOpened', 5_000);
-    const { x, y } = await elementCenter(tabId, backendNodeId);
+    const { x, y } = await elementCenter(tabId, target);
     await showCursor(tabId, sessionId, x, y, { click: true });
     await pressAt(tabId, x, y);
     const chooser = await opened;
     if (!chooser?.backendNodeId) {
       throw new Error("Clicking that didn't open a file picker. Pass the ref of the file field, or of the button that opens the picker.");
     }
-    return chooser.backendNodeId;
+    const frame =
+      (chooser.sessionId ? frameBySession(tabId, chooser.sessionId) : null) ??
+      (chooser.frameId && chooser.frameId !== topFrameId(tabId) ? frameByFrameId(tabId, chooser.frameId) : null);
+    return { nodeId: chooser.backendNodeId, session: frame };
   } finally {
-    await send(tabId, 'Page.setInterceptFileChooserDialog', { enabled: false }).catch(() => {});
+    for (const session of sessions) await send(tabId, 'Page.setInterceptFileChooserDialog', { enabled: false }, { session }).catch(() => {});
   }
 }
 
@@ -2104,14 +2337,14 @@ const CHOOSE_OPTION = `function (wanted) {
   return { chose: target.label.trim() };
 }`;
 
-async function chooseOption(tabId, backendNodeId, wanted) {
-  const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId });
+async function chooseOption(tabId, target, wanted) {
+  const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: target.nodeId }, { session: target.session });
   const { result } = await send(tabId, 'Runtime.callFunctionOn', {
     objectId: object.objectId,
     functionDeclaration: CHOOSE_OPTION,
     arguments: [{ value: wanted ?? null }],
     returnByValue: true,
-  });
+  }, { session: target.session });
   const outcome = result.value;
   if (!outcome) return null;
   if (outcome.missing) throw new Error(`That dropdown has no option "${wanted}". Its options: ${outcome.missing.map((label) => `"${label}"`).join(', ')}.`);
@@ -2133,26 +2366,45 @@ const HAS_FOCUS = `function () {
   return false;
 }`;
 
-async function hasFocus(tabId, backendNodeId) {
+async function hasFocus(tabId, target) {
   try {
-    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId });
-    const { result } = await send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: HAS_FOCUS, returnByValue: true });
+    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: target.nodeId }, { session: target.session });
+    const { result } = await send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: HAS_FOCUS, returnByValue: true }, { session: target.session });
     return result.value === true;
   } catch {
     return false;
   }
 }
 
-function refToNodeId(tabId, ref) {
-  const match = /^e(\d+)$/.exec(String(ref ?? '').trim());
-  if (!match) throw new Error(`"${ref}" is not a ref from browser_snapshot (they look like e123).`);
-  const nodeId = Number(match[1]);
-  if (!snapshotRefs.get(tabId)?.refs.has(nodeId)) {
-    throw new Error(
-      `"${ref}" isn't from a snapshot of this page (the page changed, or it came from another tab). Take a new browser_snapshot and use a ref from it.`,
-    );
+/** The message every ref that no longer names its own document gets. */
+function staleRef(ref) {
+  return new Error(
+    `"${ref}" isn't from a snapshot of this page (the page changed, or it came from another tab). Take a new browser_snapshot and use a ref from it.`,
+  );
+}
+
+/**
+ * The element a ref names: the page's own (e123), or one inside a frame of its own (f1e123). A
+ * frame's ref also carries the document its snapshot read, so a frame that has navigated since
+ * refuses it rather than acting on whatever has the same node id in the new document.
+ */
+async function refTarget(tabId, ref) {
+  const text = String(ref ?? '').trim();
+  const match = /^(?:(f\d+))?e(\d+)$/.exec(text);
+  if (!match) throw new Error(`"${ref}" is not a ref from browser_snapshot (they look like e123, or f1e123 for an element inside a frame).`);
+  const recorded = snapshotRefs.get(tabId)?.refs.get(text);
+  if (!recorded) throw staleRef(ref);
+  if (!match[1]) return { nodeId: recorded.nodeId, session: null };
+  const frame = recorded.frameId ? frameByFrameId(tabId, recorded.frameId) : null;
+  if (!frame || !recorded.loaderId) throw staleRef(ref);
+  try {
+    const { frameTree } = await send(tabId, 'Page.getFrameTree', {}, { session: frame });
+    if (frameTree.frame.loaderId !== recorded.loaderId) throw staleRef(ref);
+  } catch (error) {
+    if (/isn't from a snapshot of this page/.test(String(error?.message))) throw error;
+    throw staleRef(ref);
   }
-  return nodeId;
+  return { nodeId: recorded.nodeId, session: frame };
 }
 
 /**
@@ -2161,11 +2413,11 @@ function refToNodeId(tabId, ref) {
  * of each, since what's inside inherits the cursor. Also the elements that say they can be dragged
  * (draggable="true", as the rows of a sortable list do), so a drag can name the one it means.
  */
-async function pointerElements(tabId) {
+async function pointerElements(tabId, session = null) {
   const clickable = new Set();
   const draggable = new Set();
   try {
-    const { documents, strings } = await send(tabId, 'DOMSnapshot.captureSnapshot', { computedStyles: ['cursor'] });
+    const { documents, strings } = await send(tabId, 'DOMSnapshot.captureSnapshot', { computedStyles: ['cursor'] }, { session });
     const pointer = strings.indexOf('pointer');
     const draggableName = strings.indexOf('draggable');
     const isTrue = strings.indexOf('true');
@@ -2216,24 +2468,20 @@ const ELEMENT_BY_TEXT = `function (wanted) {
   return [found[0] ?? null, found.length];
 }`;
 
-async function elementByText(tabId, text) {
+async function elementByText(tabId, text, session = null) {
   const objectGroup = 'tabhand-find';
   try {
-    const { result: list, exceptionDetails } = await send(tabId, 'Runtime.evaluate', { expression: `(${ELEMENT_BY_TEXT})(${JSON.stringify(text)})`, objectGroup });
+    const { result: list, exceptionDetails } = await send(tabId, 'Runtime.evaluate', { expression: `(${ELEMENT_BY_TEXT})(${JSON.stringify(text)})`, objectGroup }, { session });
     if (exceptionDetails) throw new Error(`Couldn't search the page for "${text}": ${exceptionDetails.exception?.description?.split('\n')[0] ?? exceptionDetails.text}`);
     const item = (index, byValue) =>
-      send(tabId, 'Runtime.callFunctionOn', { objectId: list.objectId, functionDeclaration: `function () { return this[${index}]; }`, returnByValue: byValue, objectGroup });
+      send(tabId, 'Runtime.callFunctionOn', { objectId: list.objectId, functionDeclaration: `function () { return this[${index}]; }`, returnByValue: byValue, objectGroup }, { session });
     const { result: count } = await item(1, true);
-    if (!count.value) {
-      const named = await elementByName(tabId, text);
-      if (named) return named;
-      throw new Error(`No element on the page shows "${text}". Take a new browser_snapshot to check the wording.`);
-    }
+    if (!count.value) return await elementByName(tabId, text, session);
     const { result: element } = await item(0, false);
-    const { node } = await send(tabId, 'DOM.describeNode', { objectId: element.objectId });
-    return { backendNodeId: node.backendNodeId, count: count.value };
+    const { node } = await send(tabId, 'DOM.describeNode', { objectId: element.objectId }, { session });
+    return { target: { nodeId: node.backendNodeId, session }, count: count.value };
   } finally {
-    send(tabId, 'Runtime.releaseObjectGroup', { objectGroup }).catch(() => {});
+    send(tabId, 'Runtime.releaseObjectGroup', { objectGroup }, { session }).catch(() => {});
   }
 }
 
@@ -2242,33 +2490,64 @@ async function elementByText(tabId, text) {
  * (generated by CSS, in a closed shadow root, or borrowed from another element): what the snapshot
  * shows. Elements an agent can act on come first.
  */
-async function elementByName(tabId, text) {
+async function elementByName(tabId, text, session = null) {
   const plain = (value) => String(value ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
   const wanted = plain(text);
-  const { nodes } = await send(tabId, 'Accessibility.getFullAXTree');
+  const { nodes } = await send(tabId, 'Accessibility.getFullAXTree', {}, { session });
   const named = nodes.filter((node) => !node.ignored && node.backendDOMNodeId && node.role?.value !== 'StaticText');
   for (const test of [(name) => name === wanted, (name) => name.includes(wanted)]) {
     const found = named.filter((node) => test(plain(node.name?.value)));
     if (!found.length) continue;
     const actionable = found.filter((node) => !['generic', 'none', 'paragraph', 'heading', 'text'].includes(node.role?.value));
-    return { backendNodeId: (actionable[0] ?? found[0]).backendDOMNodeId, count: found.length };
+    return { target: { nodeId: (actionable[0] ?? found[0]).backendDOMNodeId, session }, count: found.length };
   }
   return null;
 }
 
-async function elementCenter(tabId, backendNodeId) {
+/**
+ * The element showing some text: the page first, then the frames it can read, since a share sheet
+ * or payment form often lives in one. Says which documents were looked in when nothing matches.
+ */
+async function findByText(tabId, text) {
+  const looked = [];
+  const skipped = [];
+  const seen = new Set();
+  const documents = [null, ...[...(frameSessions.get(tabId)?.values() ?? [])].filter((frame) => !frame.foreign)];
+  for (const session of documents) {
+    const where = session ? session.url || 'a frame' : 'the page';
+    if (seen.has(where)) continue;
+    seen.add(where);
+    try {
+      const found = await elementByText(tabId, text, session);
+      if (found?.target) return { ...found, searched: looked, skipped };
+      looked.push(where);
+    } catch {
+      skipped.push(where);
+    }
+  }
+  return { target: null, count: 0, searched: looked, skipped };
+}
+
+/**
+ * Where an element is on the page in viewport pixels, ready for the pointer: its own document's
+ * coordinates, plus the place of every frame around it, up to the top page.
+ */
+async function elementCenter(tabId, target) {
+  const { nodeId, session } = target;
+  if (session) await bringFramesIntoView(tabId, session);
   try {
-    await send(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId });
+    await send(tabId, 'DOM.scrollIntoViewIfNeeded', { backendNodeId: nodeId }, { session });
   } catch {}
   let quads;
   try {
-    ({ quads } = await send(tabId, 'DOM.getContentQuads', { backendNodeId }));
+    ({ quads } = await send(tabId, 'DOM.getContentQuads', { backendNodeId: nodeId }, { session }));
   } catch {
     throw new Error('That element no longer exists. Take a new browser_snapshot.');
   }
   if (!quads?.length) throw new Error('That element is not visible on the page. Take a new browser_snapshot.');
   const quad = quads[0];
-  return { x: (quad[0] + quad[2] + quad[4] + quad[6]) / 4, y: (quad[1] + quad[3] + quad[5] + quad[7]) / 4 };
+  const point = { x: (quad[0] + quad[2] + quad[4] + quad[6]) / 4, y: (quad[1] + quad[3] + quad[5] + quad[7]) / 4 };
+  return session ? toTop(tabId, session, point) : point;
 }
 
 /** The window in CSS pixels: its size, device pixel ratio and scroll. The click tools' x and y, and
@@ -2446,6 +2725,110 @@ async function canvasLook(tabId) {
 }
 
 /**
+ * Attaches to a page's cross-origin frames that Chrome is not already auto-attached to. Auto-attach
+ * reaches a frame's own children only once that frame's session asks, so a deep one can be a moment
+ * behind; a target Chrome already attached is left alone.
+ */
+async function ensureFrameTargets(tabId) {
+  const mainFrameId = topFrameId(tabId);
+  if (!mainFrameId) return;
+  let targetInfos;
+  try {
+    ({ targetInfos } = await send(tabId, 'Target.getTargets'));
+  } catch {
+    return;
+  }
+  const known = new Set([mainFrameId, ...[...(frameSessions.get(tabId)?.values() ?? [])].map((frame) => frame.frameId)]);
+  for (const info of targetInfos) {
+    if (info.type !== 'iframe' || !info.parentFrameId || !known.has(info.parentFrameId)) continue;
+    if (frameByFrameId(tabId, info.targetId)) continue;
+    const parent = info.parentFrameId === mainFrameId ? null : frameByFrameId(tabId, info.parentFrameId);
+    if (info.parentFrameId !== mainFrameId && !parent) continue;
+    if (isForeignFrameUrl(info.url)) {
+      rememberForeignFrame(tabId, { frameId: info.targetId, url: info.url, parentId: parent?.sessionId });
+      continue;
+    }
+    if (info.attached) continue;
+    try {
+      await send(tabId, 'Target.attachToTarget', { targetId: info.targetId, flatten: true }, { session: parent });
+    } catch {}
+  }
+}
+
+/**
+ * Reads the documents of the page's cross-origin frames, each in its own session, and says for each
+ * Iframe node in a document which frame it is. The frame a label names, its document's loader and
+ * its refs travel together, so a snapshot's ref is refused once that frame has navigated.
+ */
+async function readFrames(tabId, topNodes) {
+  const frameIds = new Map();
+  const entries = new Map();
+  const labels = new Map();
+  const documents = new Map();
+
+  const mapIframes = async (session, nodes) => {
+    const key = session?.sessionId ?? '';
+    const map = new Map();
+    for (const node of nodes) {
+      const role = node.role?.value;
+      if ((role !== 'Iframe' && role !== 'iframe') || !node.backendDOMNodeId) continue;
+      try {
+        const { node: described } = await send(tabId, 'DOM.describeNode', { backendNodeId: node.backendDOMNodeId }, { session });
+        if (described.frameId) map.set(node.backendDOMNodeId, described.frameId);
+      } catch {}
+    }
+    if (map.size) frameIds.set(key, map);
+  };
+
+  await mapIframes(null, topNodes);
+  for (const frame of [...(frameSessions.get(tabId)?.values() ?? [])]) {
+    if (frame.foreign) continue;
+    try {
+      const { frameTree } = await send(tabId, 'Page.getFrameTree', {}, { session: frame });
+      frame.loaderId = frameTree.frame.loaderId;
+      frame.url = frameTree.frame.url || frame.url;
+      frame.pageLoaderId = loads.get(tabId)?.loaderId;
+      const { nodes } = await send(tabId, 'Accessibility.getFullAXTree', {}, { session: frame });
+      const { clickable, draggable } = await pointerElements(tabId, frame);
+      documents.set(frame.sessionId, { nodes, clickable, draggable, url: frame.url });
+      labels.set(frameLabel(tabId, frame.frameId), { frameId: frame.frameId, loaderId: frame.loaderId });
+      await mapIframes(frame, nodes);
+    } catch {
+      documents.set(frame.sessionId, { error: "this frame couldn't be read", url: frame.url });
+    }
+  }
+
+  const addEntry = (parentKey, frameId, entry) => {
+    let byFrame = entries.get(parentKey);
+    if (!byFrame) entries.set(parentKey, (byFrame = new Map()));
+    byFrame.set(frameId, entry);
+  };
+  for (const frame of frameSessions.get(tabId)?.values() ?? []) {
+    if (frame.foreign) continue;
+    const document = documents.get(frame.sessionId);
+    const parentKey = frameParentKey(frame);
+    if (document?.error) addEntry(parentKey, frame.frameId, { error: document.error, url: document.url });
+    else if (document) {
+      addEntry(parentKey, frame.frameId, {
+        label: frameLabel(tabId, frame.frameId),
+        nodes: document.nodes,
+        clickable: document.clickable,
+        draggable: document.draggable,
+        sessionKey: frame.sessionId,
+        url: frame.url,
+      });
+    }
+  }
+  for (const frame of lostFrames.get(tabId)?.values() ?? []) {
+    if (!frameByFrameId(tabId, frame.frameId)) addEntry(frameParentKey(frame), frame.frameId, { error: "this frame isn't attached any more", url: frame.url });
+  }
+  for (const frame of foreignFrames.get(tabId)?.values() ?? []) {
+    if (!frameByFrameId(tabId, frame.frameId)) addEntry(frameParentKey(frame), frame.frameId, { error: "another extension's frame, so Tabhand can't read inside it", url: frame.url });
+  }
+  return { frameIds, entries, labels };
+}
+
+/**
  * The outline a page gets, plus a line for a page that draws itself on a canvas (Figma, FigJam, a
  * map, a virtualised grid), which the accessibility tree barely describes. A page whose canvas
  * covers most of the window counts as drawn: its picture is the content, not an empty app.
@@ -2453,14 +2836,17 @@ async function canvasLook(tabId) {
 async function takeSnapshot(tabId, narrow = {}) {
   const page = loads.get(tabId);
   const loaderId = page?.loaderId;
+  await ensureFrameTargets(tabId);
   const { nodes } = await send(tabId, 'Accessibility.getFullAXTree');
-  const { outline, drawn } = renderSnapshot(nodes, await pointerElements(tabId), narrow);
+  const { clickable, draggable } = await pointerElements(tabId);
+  const frames = await readFrames(tabId, nodes);
+  const { outline, drawn } = renderSnapshot(nodes, { clickable, draggable, frames }, narrow);
   const look = await canvasLook(tabId);
   // A narrowed outline is short by design, so only a whole page's short outline says the tree is thin.
   const thin = !narrow.find && !narrow.interactiveOnly && outline.split('\n').filter((line) => line.trim()).length <= 2;
   const hint = look.canvas >= 0.5 || (thin && look.painted) ? `\n\n${CANVAS_HINT}` : '';
   // Reading takes a round trip or two: if the page changed meanwhile, these refs are another document's.
-  if (page && loads.get(tabId) === page && page.loaderId === loaderId) rememberRefs(tabId, loaderId, outline);
+  if (page && loads.get(tabId) === page && page.loaderId === loaderId) rememberRefs(tabId, loaderId, outline, frames.labels);
   return { outline: `${outline}${hint}`, drawn: drawn || look.canvas >= 0.5 };
 }
 
@@ -2588,19 +2974,19 @@ const handlers = {
     // Choosing a dropdown option and following a link into a new tab are things only a plain click does.
     const plain = button === 'left' && !double;
     const notes = [];
-    const backendNodeId = point ? null : await targetElement(tabId, { ref, text }, 'clicked', notes);
+    const target = point ? null : await targetElement(tabId, { ref, text }, 'clicked', notes);
     const noted = (result) => (notes.length ? { ...result, notes } : result);
-    const { node } = backendNodeId ? await send(tabId, 'DOM.describeNode', { backendNodeId }).catch(() => ({ node: {} })) : { node: {} };
+    const { node } = target ? await send(tabId, 'DOM.describeNode', { backendNodeId: target.nodeId }, { session: target.session }).catch(() => ({ node: {} })) : { node: {} };
     if (plain && node.nodeName === 'OPTION') {
-      await cursorOnto(tabId, sessionId, await dropdownOf(tabId, backendNodeId), { click: true });
-      const chose = await chooseOption(tabId, backendNodeId);
+      await cursorOnto(tabId, sessionId, await dropdownOf(tabId, target), { click: true });
+      const chose = await chooseOption(tabId, target);
       if (chose !== null) return noted({ ...(await describe(tabId)), navigated: false, chose, opened: await takeOpened(tabId) });
     }
-    const at = point ?? (await elementCenter(tabId, backendNodeId));
+    const at = point ?? (await elementCenter(tabId, target));
     await showCursor(tabId, sessionId, at.x, at.y, { click: true, animate: debugCursor || undefined });
     // A link into a new tab gets opened by Tabhand, in the background. Clicking it would have
     // Chrome bring its window to the front, even from a background tab, over whatever the user is in.
-    const link = plain && backendNodeId ? await newTabLink(tabId, backendNodeId) : null;
+    const link = plain && target ? await newTabLink(tabId, target) : null;
     if (link && /^https?:/i.test(link)) {
       const { windowId, index } = await chrome.tabs.get(tabId);
       expectedOpens.push({ openerTabId: tabId, url: link, at: Date.now() });
@@ -2625,8 +3011,8 @@ const handlers = {
     const point = x !== undefined || y !== undefined ? await viewportPoint(tabId, x, y, 'hover point') : null;
     if (!point && (ref === undefined || ref === null || ref === '') && !text) throw new Error('Give the ref of the element to hover, from browser_snapshot, its text, or x and y.');
     const notes = [];
-    const backendNodeId = point ? null : await targetElement(tabId, { ref, text }, 'hovered', notes);
-    const at = point ?? (await elementCenter(tabId, backendNodeId));
+    const target = point ? null : await targetElement(tabId, { ref, text }, 'hovered', notes);
+    const at = point ?? (await elementCenter(tabId, target));
     await showCursor(tabId, sessionId, at.x, at.y);
     // A short approach, so pages that wait for the pointer to travel in (menus that look at the
     // mouse's direction, mouseenter after a mousemove) see it arrive rather than appear.
@@ -2706,19 +3092,19 @@ const handlers = {
     uploads.delete(uploadId);
     if (upload && upload.sessionId !== sessionId) throw new Error('Unknown upload.');
     await ownedTab(sessionId, tabId);
-    const backendNodeId = refToNodeId(tabId, ref);
+    const target = await refTarget(tabId, ref);
     const settle = watchNavigation(tabId);
     // A file field takes the files directly. Anything else is a button that opens a file picker:
     // click it with the picker intercepted (no system dialog) and use the field it was for.
-    const field = (await isFileField(tabId, backendNodeId)) ? backendNodeId : await fileFieldFromPicker(tabId, sessionId, backendNodeId);
-    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: field });
+    const field = (await isFileField(tabId, target)) ? target : await fileFieldFromPicker(tabId, sessionId, target);
+    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: field.nodeId }, { session: field.session });
     const payload = files.map((file, index) => ({ ...file, base64: (upload?.files[index] ?? []).join('') }));
     // A big file takes as long as it takes in the page: only the agent's cap bounds this one.
     const { exceptionDetails } = await send(tabId, 'Runtime.callFunctionOn', {
       objectId: object.objectId,
       functionDeclaration: ATTACH_FILES,
       arguments: [{ value: payload }],
-    }, { patient: true });
+    }, { patient: true, session: field.session });
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description?.split('\n')[0] ?? exceptionDetails.text);
     const navigated = await settle();
     return { ...(await describe(tabId)), navigated, opened: await takeOpened(tabId) };
@@ -2727,26 +3113,27 @@ const handlers = {
   async type(sessionId, _label, { tabId, ref, text, submit, clear }) {
     await ownedTab(sessionId, tabId);
     const settle = watchNavigation(tabId);
+    let target = null;
     if (ref !== undefined && ref !== null && ref !== '') {
-      const backendNodeId = refToNodeId(tabId, ref);
-      const { node } = await send(tabId, 'DOM.describeNode', { backendNodeId }).catch(() => ({ node: {} }));
-      if (node.nodeName === 'SELECT') await cursorOnto(tabId, sessionId, backendNodeId, { click: true });
-      const chose = await chooseOption(tabId, backendNodeId, text);
+      target = await refTarget(tabId, ref);
+      const { node } = await send(tabId, 'DOM.describeNode', { backendNodeId: target.nodeId }, { session: target.session }).catch(() => ({ node: {} }));
+      if (node.nodeName === 'SELECT') await cursorOnto(tabId, sessionId, target, { click: true });
+      const chose = await chooseOption(tabId, target, text);
       if (chose !== null) {
         const navigated = await settle();
         return { ...(await describe(tabId)), navigated, chose, opened: await takeOpened(tabId) };
       }
-      const { x, y } = await elementCenter(tabId, backendNodeId);
+      const { x, y } = await elementCenter(tabId, target);
       await showCursor(tabId, sessionId, x, y, { click: true });
-      await send(tabId, 'DOM.focus', { backendNodeId }).catch(() => {});
+      await send(tabId, 'DOM.focus', { backendNodeId: target.nodeId }, { session: target.session }).catch(() => {});
       // Some fields only take the focus from a real click. Typing without it would land in
       // whatever field had the focus before.
-      if (!(await hasFocus(tabId, backendNodeId))) await pressAt(tabId, x, y);
-      if (!(await hasFocus(tabId, backendNodeId))) {
+      if (!(await hasFocus(tabId, target))) await pressAt(tabId, x, y);
+      if (!(await hasFocus(tabId, target))) {
         throw new Error("That element didn't take the cursor, so nothing was typed. Pick a text field from a new browser_snapshot.");
       }
       if (clear) {
-        const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId });
+        const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: target.nodeId }, { session: target.session });
         await send(tabId, 'Runtime.callFunctionOn', {
           objectId: object.objectId,
           functionDeclaration: `function () {
@@ -2757,15 +3144,18 @@ const handlers = {
             selection.removeAllRanges();
             selection.addRange(range);
           }`,
-        });
+        }, { session: target.session });
         if (!text) await pressKey(tabId, 'Backspace');
       }
     }
-    if (text) await insertText(tabId, String(text));
+    // Without a ref the text goes wherever the focus is, which may be inside a frame.
+    const focused = target ? null : await focusedTarget(tabId);
+    const typingIn = target?.session ?? focused?.session ?? null;
+    if (text) await insertText(tabId, String(text), typingIn);
     if (submit) await pressKey(tabId, 'Enter');
     const navigated = await settle();
     // After Enter a page may well empty the field (a chat box, a search), so only check without it.
-    const notes = text && !submit && !navigated ? await typedNotes(tabId, String(text)) : [];
+    const notes = text && !submit && !navigated ? await typedNotes(tabId, String(text), typingIn) : [];
     return { ...(await describe(tabId)), navigated, opened: await takeOpened(tabId), ...(notes.length ? { notes } : {}) };
   },
 
@@ -2775,33 +3165,34 @@ const handlers = {
     await ownedTab(sessionId, tabId);
     const pasted = { text: typeof text === 'string' ? text : null, html: typeof html === 'string' ? html : null };
     if (pasted.text === null && pasted.html === null && !file) throw new Error('Give text, html or a file to paste.');
-    let backendNodeId;
-    if (ref !== undefined && ref !== null && ref !== '') {
-      backendNodeId = refToNodeId(tabId, ref);
-      const { x, y } = await elementCenter(tabId, backendNodeId);
-      await showCursor(tabId, sessionId, x, y, { click: true });
-      await send(tabId, 'DOM.focus', { backendNodeId }).catch(() => {});
-      if (!(await hasFocus(tabId, backendNodeId))) await pressAt(tabId, x, y);
-      if (!(await hasFocus(tabId, backendNodeId))) {
-        throw new Error("That element didn't take the cursor, so nothing was pasted. Pick a field or editor from a new browser_snapshot.");
-      }
-    } else {
-      backendNodeId = await elementFrom(tabId, { expression: FOCUSED_ELEMENT });
-      if (!backendNodeId) throw new Error("Nothing has the focus in that tab, so there's nowhere to paste. Pass the ref of a field or editor from browser_snapshot, or click it first.");
-      await cursorOnto(tabId, sessionId, backendNodeId);
-    }
+    // Taken even if the target turns out wrong, so a failed paste never leaves its file in memory.
     const upload = uploadId ? uploads.get(uploadId) : null;
     if (uploadId) uploads.delete(uploadId);
     if (upload && upload.sessionId !== sessionId) throw new Error('Unknown upload.');
+    let target;
+    if (ref !== undefined && ref !== null && ref !== '') {
+      target = await refTarget(tabId, ref);
+      const { x, y } = await elementCenter(tabId, target);
+      await showCursor(tabId, sessionId, x, y, { click: true });
+      await send(tabId, 'DOM.focus', { backendNodeId: target.nodeId }, { session: target.session }).catch(() => {});
+      if (!(await hasFocus(tabId, target))) await pressAt(tabId, x, y);
+      if (!(await hasFocus(tabId, target))) {
+        throw new Error("That element didn't take the cursor, so nothing was pasted. Pick a field or editor from a new browser_snapshot.");
+      }
+    } else {
+      target = await focusedTarget(tabId);
+      if (!target) throw new Error("Nothing has the focus in that tab, so there's nowhere to paste. Pass the ref of a field or editor from browser_snapshot, or click it first.");
+      await cursorOnto(tabId, sessionId, target);
+    }
     const payload = { ...pasted, file: file ? { ...file, base64: (upload?.files[0] ?? []).join('') } : null };
     const settle = watchNavigation(tabId);
-    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId });
+    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: target.nodeId }, { session: target.session });
     const { result, exceptionDetails } = await send(tabId, 'Runtime.callFunctionOn', {
       objectId: object.objectId,
       functionDeclaration: PASTE_EVENT,
       arguments: [{ value: payload }],
       returnByValue: true,
-    }, { patient: true });
+    }, { patient: true, session: target.session });
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description?.split('\n')[0] ?? exceptionDetails.text);
     const { handled, editable, contenteditable, plain } = result.value;
     let inserted = null;
@@ -2813,11 +3204,11 @@ const handlers = {
           functionDeclaration: INSERT_HTML,
           arguments: [{ value: pasted.html }],
           returnByValue: true,
-        });
+        }, { session: target.session });
         if (done.value) inserted = 'html';
       }
       if (!inserted && (pasted.text !== null || plain)) {
-        await insertText(tabId, pasted.text ?? plain);
+        await insertText(tabId, pasted.text ?? plain, target.session);
         inserted = 'text';
       }
     }
@@ -2825,7 +3216,7 @@ const handlers = {
     let field;
     if (editable) {
       try {
-        const { result: held } = await send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: ELEMENT_FIELD, returnByValue: true });
+        const { result: held } = await send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: ELEMENT_FIELD, returnByValue: true }, { session: target.session });
         const { text: value, password } = held.value;
         if (!password) field = value.length > 200 ? `${value.slice(0, 200)}…` : value;
       } catch {}
@@ -2842,7 +3233,7 @@ const handlers = {
 
   async press_key(sessionId, _label, { tabId, key }) {
     await ownedTab(sessionId, tabId);
-    await cursorOnto(tabId, sessionId, await elementFrom(tabId, { expression: FOCUSED_ELEMENT }));
+    await cursorOnto(tabId, sessionId, await focusedTarget(tabId));
     const settle = watchNavigation(tabId);
     await pressKey(tabId, key);
     const navigated = await settle();
@@ -2851,11 +3242,13 @@ const handlers = {
 
   async handle_dialog(sessionId, _label, { tabId, accept, text }) {
     await ownedTab(sessionId, tabId, { debug: false });
-    if (!dialogs.has(tabId)) throw new Error('No dialog is waiting in that tab.');
+    const dialog = dialogs.get(tabId);
+    if (!dialog) throw new Error('No dialog is waiting in that tab.');
     const settle = watchNavigation(tabId);
     try {
       await attach(tabId);
-      await send(tabId, 'Page.handleJavaScriptDialog', { accept: accept !== false, ...(text !== undefined ? { promptText: String(text) } : {}) });
+      const session = dialog.sessionId ? frameBySession(tabId, dialog.sessionId) : null;
+      await send(tabId, 'Page.handleJavaScriptDialog', { accept: accept !== false, ...(text !== undefined ? { promptText: String(text) } : {}) }, { session });
     } catch {
       // Already answered, most likely by the user in Chrome.
       dialogs.delete(tabId);
