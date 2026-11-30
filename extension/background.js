@@ -7,7 +7,7 @@
 
 import { badgeImage, tabhandBadge } from './badge.js';
 import { tabhandCursor } from './cursor.js';
-import { renderSnapshot } from './snapshot.js';
+import { cleanName, renderSnapshot } from './snapshot.js';
 import { cleanLook, themeFor } from './themes.js';
 import { helperOutdated, oldHelperNote } from './versions.js';
 import * as windows from './windows.js';
@@ -370,8 +370,9 @@ const loads = new Map();
  * tabId -> the refs (DOM backend node ids) its snapshots handed out, and the document each belongs
  * to, to tell on a re-attach whether the page is still the same one. Chrome gives the same ids to a
  * new document's elements, so a ref from before would quietly name whatever has that id now; see
- * refTarget. A ref is e123 in the page, or f1e123 in its first cross-origin frame, so a frame's ids
- * never stand for elements of the page around it.
+ * refTarget. Each also keeps the element's accessibility role and name, so an element the page
+ * re-rendered can be found again in the same document. A ref is e123 in the page, or f1e123 in its
+ * first cross-origin frame, so a frame's ids never stand for elements of the page around it.
  */
 const snapshotRefs = new Map();
 
@@ -423,14 +424,14 @@ function frameLabel(tabId, frameId) {
 }
 
 /** Adds the refs an outline gives the agent to its tab's set for the document with this loader. */
-function rememberRefs(tabId, loaderId, outline, frames) {
+function rememberRefs(tabId, loaderId, outline, frames, details) {
   let entry = snapshotRefs.get(tabId);
   if (entry?.loaderId !== loaderId) snapshotRefs.set(tabId, (entry = { loaderId, refs: new Map() }));
   for (const [, label, id] of outline.matchAll(/\[ref=(?:f(\d+))?e(\d+)\]/g)) {
     const ref = label ? `f${label}e${id}` : `e${id}`;
     const where = label ? frames?.get(Number(label)) : null;
     if (label && !where) continue;
-    entry.refs.set(ref, { nodeId: Number(id), frameId: where?.frameId ?? null, loaderId: where?.loaderId ?? null });
+    entry.refs.set(ref, { nodeId: Number(id), frameId: where?.frameId ?? null, loaderId: where?.loaderId ?? null, ...details.get(ref) });
   }
 }
 
@@ -633,8 +634,15 @@ function onDebuggerDetach(source, reason) {
 const dialogs = new Map();
 /** tabId -> dialogs Tabhand closed itself, reported with the tab's next result */
 const dialogNotes = new Map();
+/** tabId -> notes about the step running now (a ref found again after a re-render), with its result */
+const stepNotes = new Map();
 /** Steps waiting to hear that their tab opened a dialog (see withDialogs) */
 const dialogWaiters = new Set();
+
+/** Adds a note for the agent to the step's result. */
+function noteStep(tabId, note) {
+  stepNotes.set(tabId, [...(stepNotes.get(tabId) ?? []), note]);
+}
 
 /**
  * A dialog blocks its page, and every step in it, until it's answered. An alert only informs, and
@@ -674,6 +682,7 @@ async function withDialogs(sessionId, tabId, cmd, run) {
   if (!sessions[sessionId]?.tabIds.includes(tabId)) return run();
   const waiting = dialogs.get(tabId);
   if (waiting) throw new Error(dialogQuestion(waiting));
+  stepNotes.delete(tabId);
   let waiter;
   const opened = new Promise((resolve) => dialogWaiters.add((waiter = { tabId, resolve })));
   try {
@@ -689,9 +698,10 @@ async function withDialogs(sessionId, tabId, cmd, run) {
 }
 
 function withNotes(tabId, result) {
-  const notes = dialogNotes.get(tabId);
+  const notes = [...(dialogNotes.get(tabId) ?? []), ...(stepNotes.get(tabId) ?? [])];
   dialogNotes.delete(tabId);
-  return notes && result && typeof result === 'object' ? { ...result, notes: [...(result.notes ?? []), ...notes] } : result;
+  stepNotes.delete(tabId);
+  return notes.length && result && typeof result === 'object' ? { ...result, notes: [...(result.notes ?? []), ...notes] } : result;
 }
 
 // ---------------------------------------------------------------- tabs that pages open
@@ -831,6 +841,7 @@ chrome.tabs.onRemoved.addListener((tabId) => forgetTab(tabId));
 async function forgetTab(tabId) {
   dialogs.delete(tabId);
   dialogNotes.delete(tabId);
+  stepNotes.delete(tabId);
   attached.delete(tabId);
   quietTabs.delete(tabId);
   drops.delete(tabId);
@@ -2384,27 +2395,102 @@ function staleRef(ref) {
 }
 
 /**
+ * How a ref's element is named to the agent: its accessibility role and name. A plain element the
+ * page made clickable has no role of its own, so it keeps the kind the outline gave it.
+ */
+function refLabel(recorded) {
+  const role = recorded.role && !['generic', 'none', 'presentation'].includes(recorded.role) ? recorded.role : recorded.kind || 'element';
+  const name = recorded.name || recorded.label;
+  return name ? `${role} "${name}"` : role;
+}
+
+/** The message for a ref whose element has left the page, naming it so the agent can find it again. */
+function goneRef(ref, recorded) {
+  const named = recorded ? `${refLabel(recorded)} (${ref})` : ref;
+  const find = recorded?.name
+    ? ` Use browser_snapshot with find: ${JSON.stringify(recorded.name)} to get its new ref.`
+    : ' Take a new browser_snapshot to get a new ref.';
+  return new Error(`${named} is gone from the page.${find}`);
+}
+
+/**
+ * Whether a ref's backend node still names an element of its document. A page that re-renders
+ * replaces its elements: the old node still answers, but it is no longer part of the page.
+ */
+async function nodeConnected(tabId, target) {
+  try {
+    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: target.nodeId }, { session: target.session });
+    const { result } = await send(tabId, 'Runtime.callFunctionOn', {
+      objectId: object.objectId,
+      functionDeclaration: 'function () { return this.isConnected === true; }',
+      returnByValue: true,
+    }, { session: target.session });
+    await send(tabId, 'Runtime.releaseObject', { objectId: object.objectId }, { session: target.session }).catch(() => {});
+    return result?.value === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The element a re-rendered ref now names: the live elements of its own document with the same
+ * accessibility role and name. One is it. With several, the ref's remembered place picks one only
+ * when the page holds the same number of them as when the snapshot was taken; never a guess.
+ */
+async function findRefAgain(tabId, recorded, session) {
+  if (!recorded.role || !recorded.name) return null;
+  const { nodes } = await send(tabId, 'Accessibility.getFullAXTree', {}, { session });
+  const matches = [];
+  const seen = new Set();
+  for (const node of nodes) {
+    if (node.ignored || !node.backendDOMNodeId || seen.has(node.backendDOMNodeId)) continue;
+    if ((node.role?.value ?? '') !== recorded.role || cleanName(node.name?.value) !== recorded.name) continue;
+    seen.add(node.backendDOMNodeId);
+    matches.push(node);
+  }
+  const sameCount = matches.length === recorded.count && recorded.index !== null;
+  const chosen = matches.length === 1 ? matches[0] : sameCount ? matches[recorded.index] : null;
+  return chosen ? { nodeId: chosen.backendDOMNodeId } : null;
+}
+
+/**
  * The element a ref names: the page's own (e123), or one inside a frame of its own (f1e123). A
  * frame's ref also carries the document its snapshot read, so a frame that has navigated since
- * refuses it rather than acting on whatever has the same node id in the new document.
+ * refuses it rather than acting on whatever has the same node id in the new document. When the
+ * element was re-rendered away, it is found again in the same document by its role and name
+ * (see findRefAgain), so the agent keeps its ref.
  */
 async function refTarget(tabId, ref) {
   const text = String(ref ?? '').trim();
   const match = /^(?:(f\d+))?e(\d+)$/.exec(text);
   if (!match) throw new Error(`"${ref}" is not a ref from browser_snapshot (they look like e123, or f1e123 for an element inside a frame).`);
-  const recorded = snapshotRefs.get(tabId)?.refs.get(text);
+  const entry = snapshotRefs.get(tabId);
+  const recorded = entry?.refs.get(text);
   if (!recorded) throw staleRef(ref);
-  if (!match[1]) return { nodeId: recorded.nodeId, session: null };
-  const frame = recorded.frameId ? frameByFrameId(tabId, recorded.frameId) : null;
-  if (!frame || !recorded.loaderId) throw staleRef(ref);
-  try {
-    const { frameTree } = await send(tabId, 'Page.getFrameTree', {}, { session: frame });
-    if (frameTree.frame.loaderId !== recorded.loaderId) throw staleRef(ref);
-  } catch (error) {
-    if (/isn't from a snapshot of this page/.test(String(error?.message))) throw error;
-    throw staleRef(ref);
+  let session = null;
+  if (match[1]) {
+    const frame = recorded.frameId ? frameByFrameId(tabId, recorded.frameId) : null;
+    if (!frame || !recorded.loaderId) throw staleRef(ref);
+    try {
+      const { frameTree } = await send(tabId, 'Page.getFrameTree', {}, { session: frame });
+      if (frameTree.frame.loaderId !== recorded.loaderId) throw staleRef(ref);
+    } catch (error) {
+      if (/isn't from a snapshot of this page/.test(String(error?.message))) throw error;
+      throw staleRef(ref);
+    }
+    session = frame;
+  } else {
+    // A ref from before the page navigated belongs to another document, even if its old node
+    // still answers: the refs are dropped on a navigation this far, and this catches a late one.
+    const loaderId = loads.get(tabId)?.loaderId;
+    if (loaderId && entry?.loaderId && loaderId !== entry.loaderId) throw staleRef(ref);
   }
-  return { nodeId: recorded.nodeId, session: frame };
+  if (await nodeConnected(tabId, { nodeId: recorded.nodeId, session })) return { nodeId: recorded.nodeId, session };
+  const again = await findRefAgain(tabId, recorded, session);
+  if (!again) throw goneRef(text, recorded);
+  recorded.nodeId = again.nodeId;
+  noteStep(tabId, `${text} was re-rendered; Tabhand found ${refLabel(recorded)} again.`);
+  return { nodeId: again.nodeId, session };
 }
 
 /**
@@ -2838,13 +2924,13 @@ async function takeSnapshot(tabId, narrow = {}) {
   const { nodes } = await send(tabId, 'Accessibility.getFullAXTree');
   const { clickable, draggable } = await pointerElements(tabId);
   const frames = await readFrames(tabId, nodes);
-  const { outline, drawn } = renderSnapshot(nodes, { clickable, draggable, frames }, narrow);
+  const { outline, drawn, refs } = renderSnapshot(nodes, { clickable, draggable, frames }, narrow);
   const look = await canvasLook(tabId);
   // A narrowed outline is short by design, so only a whole page's short outline says the tree is thin.
   const thin = !narrow.find && !narrow.interactiveOnly && outline.split('\n').filter((line) => line.trim()).length <= 2;
   const hint = look.canvas >= 0.5 || (thin && look.painted) ? `\n\n${CANVAS_HINT}` : '';
   // Reading takes a round trip or two: if the page changed meanwhile, these refs are another document's.
-  if (page && loads.get(tabId) === page && page.loaderId === loaderId) rememberRefs(tabId, loaderId, outline, frames.labels);
+  if (page && loads.get(tabId) === page && page.loaderId === loaderId) rememberRefs(tabId, loaderId, outline, frames.labels, refs);
   return { outline: `${outline}${hint}`, drawn: drawn || look.canvas >= 0.5 };
 }
 

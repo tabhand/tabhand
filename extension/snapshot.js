@@ -34,6 +34,8 @@ const clean = (text, max = 150) => {
   const value = String(text ?? '').replace(/\s+/g, ' ').trim();
   return value.length > max ? `${value.slice(0, max)}…` : value;
 };
+/** The cleaned accessible name, as an outline shows it and a re-rendered ref is searched for. */
+export { clean as cleanName };
 
 /** The text inside a node, for naming a clickable element that has no name of its own. An icon's
  * alt text often repeats the label next to it; that's said once. */
@@ -116,10 +118,15 @@ export function narrowSnapshot(text, { find, interactiveOnly } = {}) {
  * and each entry is either a frame to read ({ label, nodes, clickable, draggable, sessionKey }) or
  * a note about one that can't be read ({ error, url }). A frame's refs carry its label (f1e123),
  * so an element inside one is never mistaken for an element of the page around it.
- * @returns {{ outline: string, drawn: boolean }}
+ * `refs` says what each ref named, so a page that re-renders an element can be searched for it
+ * again: its accessibility role and name, and where it sat among the document's elements with
+ * the same role and name.
+ * @returns {{ outline: string, drawn: boolean, refs: Map<string, { role: string, name: string,
+ *   index: number|null, count: number|null, kind?: string, label?: string }> }}
  */
 export function renderSnapshot(nodes, { clickable = new Set(), draggable = new Set(), frames = null } = {}, narrow = {}) {
-  if (!nodes?.length) return { outline: '(empty page)', drawn: false };
+  const refs = new Map();
+  if (!nodes?.length) return { outline: '(empty page)', drawn: false, refs };
   // Narrowed, the whole page is read first (within reason), so a match far down still turns up.
   const narrowing = Boolean(narrow.find || narrow.interactiveOnly);
   const limit = narrowing ? 2_000_000 : MAX_CHARS;
@@ -130,13 +137,14 @@ export function renderSnapshot(nodes, { clickable = new Set(), draggable = new S
   let truncated = false;
 
   const push = (line) => {
-    if (truncated) return;
+    if (truncated) return false;
     if (size + line.length > limit) {
       truncated = true;
-      return;
+      return false;
     }
     lines.push(line);
     size += line.length + 1;
+    return true;
   };
 
   // One document: the page, or the document inside one of its frames. Its own tree and its own
@@ -159,6 +167,26 @@ export function renderSnapshot(nodes, { clickable = new Set(), draggable = new S
       return refInside.get(node.nodeId);
     };
 
+    // The elements of this document with the same role and name, in tree order: a re-rendered
+    // element is looked for among them (see findRefAgain in background.js), so each ref remembers
+    // its place and how many there were.
+    const alike = new Map();
+    for (const node of docNodes) {
+      const role = node.role?.value ?? '';
+      const name = clean(node.name?.value);
+      if (node.ignored || !node.backendDOMNodeId || !role || !name) continue;
+      const key = `${role}\u0000${name}`;
+      let group = alike.get(key);
+      if (!group) alike.set(key, (group = { count: 0, at: new Map() }));
+      if (!group.at.has(node.backendDOMNodeId)) group.at.set(node.backendDOMNodeId, group.count++);
+    }
+    const remember = (ref, node, extra = {}) => {
+      const role = node.role?.value ?? '';
+      const name = clean(node.name?.value);
+      const group = alike.get(`${role}\u0000${name}`);
+      refs.set(ref, { role, name, index: group?.at.get(node.backendDOMNodeId) ?? null, count: group?.count ?? null, ...extra });
+    };
+
     // inRef: inside an element that already has a ref, so clicking that one does it.
     const walk = (node, depth, parentName, inRef = false) => {
       if (!node || truncated) return;
@@ -172,7 +200,8 @@ export function renderSnapshot(nodes, { clickable = new Set(), draggable = new S
       if (!inRef && kind && !ACTIONABLE.has(role) && role !== 'StaticText' && !hasRefInside(node)) {
         const label = name || textInside(node, byId, 80);
         if (label) {
-          push(`${pad}- ${kind} "${label}" [ref=${refPrefix}e${node.backendDOMNodeId}]`);
+          const ref = `${refPrefix}e${node.backendDOMNodeId}`;
+          if (push(`${pad}- ${kind} "${label}" [ref=${ref}]`)) remember(ref, node, { kind, label });
           for (const child of children) walk(child, depth + 1, label, true);
           return;
         }
@@ -198,8 +227,9 @@ export function renderSnapshot(nodes, { clickable = new Set(), draggable = new S
         line += ` value="${clean(node.value.value, 100)}"`;
       }
       const hasRef = Boolean(node.backendDOMNodeId && (ACTIONABLE.has(role) || properties.get('focusable') === true));
-      if (hasRef) line += ` [ref=${refPrefix}e${node.backendDOMNodeId}]`;
-      push(line);
+      const ref = hasRef ? `${refPrefix}e${node.backendDOMNodeId}` : null;
+      if (ref) line += ` [ref=${ref}]`;
+      if (push(line) && ref) remember(ref, node, { label: name });
 
       // An Iframe node opens the document inside it, when that document is a frame of its own.
       if (role === 'Iframe' || role === 'iframe') {
@@ -227,14 +257,14 @@ export function renderSnapshot(nodes, { clickable = new Set(), draggable = new S
   renderDocument(nodes, { clickable, draggable });
   const more = 'Pass find: "some text" to read just that part, or interactiveOnly: true for only what you can act on.';
   const whole = lines.join('\n');
-  if (!whole) return { outline: '(no readable content)', drawn: false };
+  if (!whole) return { outline: '(no readable content)', drawn: false, refs };
   if (narrowing) {
     const narrowed = narrowSnapshot(whole, narrow);
-    if (narrowed.length <= MAX_CHARS) return { outline: narrowed, drawn: true };
-    return { outline: `${narrowed.slice(0, narrowed.lastIndexOf('\n', MAX_CHARS))}\n… (still very long. Narrow it with more specific find text.)`, drawn: true };
+    if (narrowed.length <= MAX_CHARS) return { outline: narrowed, drawn: true, refs };
+    return { outline: `${narrowed.slice(0, narrowed.lastIndexOf('\n', MAX_CHARS))}\n… (still very long. Narrow it with more specific find text.)`, drawn: true, refs };
   }
   if (truncated) lines.push(`… (snapshot truncated: the page is very long. ${more})`);
-  return { outline: lines.join('\n'), drawn: true };
+  return { outline: lines.join('\n'), drawn: true, refs };
 }
 
 /** What an Iframe node says instead of a document it can't show: the reason, and the frame's URL. */
