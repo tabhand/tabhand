@@ -133,6 +133,7 @@ Windows-only code lives in `src/windows.mjs` and `extension/windows.js`. The sha
 | `browser_hover` | Move the pointer over an element (by ref, text, or `x` and `y`) to reveal controls that only show on hover, and get a fresh snapshot with refs for them |
 | `browser_drag` | Drag one element onto another, by ref or text, or from `x`/`y` to `toX`/`toY`: reorder lists, move cards between columns. Works with the browser's own drag and drop and with pages that follow the mouse |
 | `browser_type` | Type into a field, optionally clearing it first and pressing Enter after, or choose a dropdown option by its text |
+| `browser_paste` | Paste text, HTML, images or files into a field or rich editor as Cmd+V does, so apps that handle paste themselves (Slack, Notion, Google Docs, Figma) get them |
 | `browser_press_key` | Press a key or combination such as `Shift+Tab` |
 | `browser_scroll` | Scroll up or down, or with `zoom` zoom a canvas app in or out around a point, as a trackpad pinch does |
 | `browser_upload_file` | Attach files from your computer to a file field, or through the button that opens a file picker (no system dialog appears) |

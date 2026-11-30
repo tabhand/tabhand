@@ -528,7 +528,7 @@ const dialogQuestion = (dialog) =>
   `The page is waiting for an answer to a ${dialog.type} dialog: "${dialog.message}". Answer it with browser_handle_dialog first.`;
 
 /** Steps whose results can tell the agent about a dialog; the others stop with the question. */
-const REPORTS_DIALOGS = new Set(['click', 'hover', 'drag', 'type', 'press_key', 'navigate', 'upload_files']);
+const REPORTS_DIALOGS = new Set(['click', 'hover', 'drag', 'type', 'paste', 'press_key', 'navigate', 'upload_files']);
 
 /** Runs a step in an agent's tab. If the page opens a confirm or prompt meanwhile, returns with it
  * instead of waiting on the blocked page. */
@@ -1426,6 +1426,9 @@ const FOCUSED_FIELD = `(() => {
   while (element?.shadowRoot?.activeElement) element = element.shadowRoot.activeElement;
   return { text: element ? String(element.value ?? element.textContent ?? '') : '', password: element?.type === 'password' };
 })()`;
+
+/** What an element holds, for telling the agent what a paste left in it. */
+const ELEMENT_FIELD = `function () { return { text: String(this.value ?? this.textContent ?? ''), password: this.type === 'password' }; }`;
 
 /** A note for the agent when the field doesn't hold what it typed: the page trimmed, reformatted or
  * refused it. */
@@ -2328,6 +2331,12 @@ const PUNCTUATION = {
   '`': { code: 'Backquote', keyCode: 192 },
 };
 const MODIFIERS = { Alt: 1, Control: 2, Ctrl: 2, Meta: 4, Cmd: 4, Command: 4, Shift: 8 };
+/** Keys that only exist as clipboard shortcuts in the browser, which Tabhand can't press. */
+const CLIPBOARD_KEYS = {
+  Paste: "Paste isn't a key Tabhand can press. Use browser_paste.",
+  Copy: "Copy isn't a key Tabhand can press: Tabhand can't copy from a page.",
+  Cut: "Cut isn't a key Tabhand can press: Tabhand can't cut from a page.",
+};
 
 async function pressKey(tabId, combo) {
   const parts = String(combo).split('+');
@@ -2355,12 +2364,43 @@ async function pressKey(tabId, combo) {
       windowsVirtualKeyCode: isLetter ? upper.charCodeAt(0) : punctuation?.keyCode ?? name.charCodeAt(0),
       text: modifiers & ~8 ? undefined : name,
     };
+  } else if (CLIPBOARD_KEYS[name]) {
+    throw new Error(CLIPBOARD_KEYS[name]);
   } else {
     throw new Error(`Unknown key "${name}".`);
   }
   await send(tabId, 'Input.dispatchKeyEvent', { type: event.text ? 'keyDown' : 'rawKeyDown', modifiers: held, ...event });
   await send(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', modifiers, ...event, text: undefined });
 }
+
+/**
+ * Runs on the target: the paste event a page's own handler sees, with the clipboard's text, HTML and
+ * file. The page gets the first say, as with Cmd+V; `handled` says whether it took it.
+ */
+const PASTE_EVENT = `function (payload) {
+  const transfer = new DataTransfer();
+  if (payload.text !== null) transfer.setData('text/plain', payload.text);
+  if (payload.html !== null) transfer.setData('text/html', payload.html);
+  if (payload.file) {
+    const binary = atob(payload.file.base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    transfer.items.add(new File([bytes], payload.file.name, { type: payload.file.type }));
+  }
+  const event = new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true, composed: true });
+  this.dispatchEvent(event);
+  const tag = this.tagName;
+  const editable = Boolean(this.isContentEditable) || tag === 'TEXTAREA' ||
+    (tag === 'INPUT' && !['button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit'].includes(this.type));
+  // What a browser would paste into a plain field when the clipboard only carries HTML.
+  const plain = payload.text !== null ? payload.text
+    : payload.html !== null ? new DOMParser().parseFromString(payload.html, 'text/html').body.textContent
+    : '';
+  return { handled: event.defaultPrevented, editable, contenteditable: Boolean(this.isContentEditable), plain };
+}`;
+
+/** Runs on the editable: puts HTML where the caret is, as the browser's own paste would. */
+const INSERT_HTML = `function (html) { return document.execCommand('insertHTML', false, html); }`;
 
 // ---------------------------------------------------------------- commands
 
@@ -2727,6 +2767,77 @@ const handlers = {
     // After Enter a page may well empty the field (a chat box, a search), so only check without it.
     const notes = text && !submit && !navigated ? await typedNotes(tabId, String(text)) : [];
     return { ...(await describe(tabId)), navigated, opened: await takeOpened(tabId), ...(notes.length ? { notes } : {}) };
+  },
+
+  // A paste the page's own handler sees, as Cmd+V would give it. A handler that doesn't call
+  // preventDefault leaves the insert to the browser, so Tabhand does it, as Chrome would.
+  async paste(sessionId, _label, { tabId, ref, text, html, uploadId, file }) {
+    await ownedTab(sessionId, tabId);
+    const pasted = { text: typeof text === 'string' ? text : null, html: typeof html === 'string' ? html : null };
+    if (pasted.text === null && pasted.html === null && !file) throw new Error('Give text, html or a file to paste.');
+    let backendNodeId;
+    if (ref !== undefined && ref !== null && ref !== '') {
+      backendNodeId = refToNodeId(tabId, ref);
+      const { x, y } = await elementCenter(tabId, backendNodeId);
+      await showCursor(tabId, sessionId, x, y, { click: true });
+      await send(tabId, 'DOM.focus', { backendNodeId }).catch(() => {});
+      if (!(await hasFocus(tabId, backendNodeId))) await pressAt(tabId, x, y);
+      if (!(await hasFocus(tabId, backendNodeId))) {
+        throw new Error("That element didn't take the cursor, so nothing was pasted. Pick a field or editor from a new browser_snapshot.");
+      }
+    } else {
+      backendNodeId = await elementFrom(tabId, { expression: FOCUSED_ELEMENT });
+      if (!backendNodeId) throw new Error("Nothing has the focus in that tab, so there's nowhere to paste. Pass the ref of a field or editor from browser_snapshot, or click it first.");
+      await cursorOnto(tabId, sessionId, backendNodeId);
+    }
+    const upload = uploadId ? uploads.get(uploadId) : null;
+    if (uploadId) uploads.delete(uploadId);
+    if (upload && upload.sessionId !== sessionId) throw new Error('Unknown upload.');
+    const payload = { ...pasted, file: file ? { ...file, base64: (upload?.files[0] ?? []).join('') } : null };
+    const settle = watchNavigation(tabId);
+    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId });
+    const { result, exceptionDetails } = await send(tabId, 'Runtime.callFunctionOn', {
+      objectId: object.objectId,
+      functionDeclaration: PASTE_EVENT,
+      arguments: [{ value: payload }],
+      returnByValue: true,
+    }, { patient: true });
+    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description?.split('\n')[0] ?? exceptionDetails.text);
+    const { handled, editable, contenteditable, plain } = result.value;
+    let inserted = null;
+    if (!handled && editable) {
+      // A contenteditable keeps HTML's formatting; everything else takes the text a browser would.
+      if (contenteditable && pasted.html !== null) {
+        const { result: done } = await send(tabId, 'Runtime.callFunctionOn', {
+          objectId: object.objectId,
+          functionDeclaration: INSERT_HTML,
+          arguments: [{ value: pasted.html }],
+          returnByValue: true,
+        });
+        if (done.value) inserted = 'html';
+      }
+      if (!inserted && (pasted.text !== null || plain)) {
+        await insertText(tabId, pasted.text ?? plain);
+        inserted = 'text';
+      }
+    }
+    const navigated = await settle();
+    let field;
+    if (editable) {
+      try {
+        const { result: held } = await send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: ELEMENT_FIELD, returnByValue: true });
+        const { text: value, password } = held.value;
+        if (!password) field = value.length > 200 ? `${value.slice(0, 200)}…` : value;
+      } catch {}
+    }
+    return {
+      ...(await describe(tabId)),
+      navigated,
+      opened: await takeOpened(tabId),
+      handled,
+      inserted,
+      ...(field !== undefined ? { field } : {}),
+    };
   },
 
   async press_key(sessionId, _label, { tabId, key }) {

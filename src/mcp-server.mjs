@@ -101,6 +101,31 @@ export async function runMcpServer({ label, theme } = {}) {
     return bridge;
   };
   const call = (cmd, params) => bridgeFor().request(cmd, params);
+  /**
+   * A file's bytes for an upload or a paste, refusing one over the cap before reading it. A missing
+   * file is the mistake agents make most here, so it says where it looked.
+   */
+  const readFile = (full, capBytes) => {
+    let size;
+    try {
+      size = fs.statSync(full).size;
+    } catch (error) {
+      throw new Error(error.code === 'ENOENT' ? `No file at ${full}.` : `Couldn't read ${full}: ${error.message}`);
+    }
+    if (size > capBytes) throw new Error(`That's more than ${MAX_UPLOAD_BYTES / 1024 / 1024} MB of files.`);
+    try {
+      return fs.readFileSync(full);
+    } catch (error) {
+      throw new Error(`Couldn't read ${full}: ${error.message}`);
+    }
+  };
+  /** Sends a file's bytes to the extension in pieces: messages to an extension are capped at 1 MB. */
+  const sendFile = async (uploadId, index, data, forTab) => {
+    const base64 = data.toString('base64');
+    for (let at = 0; at < base64.length; at += UPLOAD_PIECE) {
+      await call('upload_part', { uploadId, file: index, data: base64.slice(at, at + UPLOAD_PIECE), forTab });
+    }
+  };
   /** Profiles need a bridge from 0.9 on; an older one would open the tab wherever it likes. */
   const needProfiles = async () => {
     await bridgeFor().connect();
@@ -312,6 +337,39 @@ export async function runMcpServer({ label, theme } = {}) {
   );
 
   tool(
+    'browser_paste',
+    'Paste into a field or rich editor as Cmd+V would, so apps that handle paste themselves (Slack, Notion, Google Docs, Figma) get text, HTML and images or files from this computer. Pass text, html and/or file. The target is the element that has focus, or pass a field\'s ref to focus it first. The page\'s own paste handler sees the paste; when it doesn\'t handle it, Tabhand inserts the content into the field.',
+    {
+      tabId,
+      ref: z.string().optional().describe('Field or editor ref from browser_snapshot to paste into. Omit to paste where the focus already is.'),
+      text: z.string().optional().describe('Plain text to paste.'),
+      html: z.string().optional().describe('HTML to paste, which rich editors keep formatted.'),
+      file: z.string().optional().describe('An image or any file from this computer to paste: an absolute path, or relative to the directory you run in.'),
+    },
+    async ({ tabId, ref, text: plain, html, file }) => {
+      if (plain === undefined && html === undefined && !file?.trim()) throw new Error('Give text, html or a file to paste.');
+      const uploadId = file?.trim() ? crypto.randomUUID() : null;
+      let pasted = null;
+      if (uploadId) {
+        const full = path.resolve(file);
+        await sendFile(uploadId, 0, readFile(full, MAX_UPLOAD_BYTES), tabId);
+        pasted = { name: path.basename(full), type: mimeType(full) };
+      }
+      const result = await call('paste', { tabId, ref, text: plain, html, uploadId, ...(pasted ? { file: pasted } : {}) });
+      const content = [plain !== undefined ? 'text' : null, html !== undefined ? 'HTML' : null, pasted?.name].filter(Boolean).join(', ');
+      const how = result.handled
+        ? 'The page handled the paste itself.'
+        : result.inserted === 'html'
+          ? "Tabhand inserted the HTML, since the page didn't handle the paste."
+          : result.inserted === 'text'
+            ? "Tabhand inserted the text, since the page didn't handle the paste."
+            : "The page didn't handle the paste, and the field can't take it, so nothing was inserted.";
+      const held = result.field === undefined ? '' : `\nThe field now reads "${result.field}".`;
+      return text(`Pasted ${content}.\n${tabLine(result)}${navigatedNote(result)}\n${how}${held}`);
+    },
+  );
+
+  tool(
     'browser_press_key',
     'Press a key in the page: Enter, Tab, Escape, Backspace, Delete, Insert, Home, End, PageUp, PageDown, an arrow, Space, F1 to F12, Shift, Control, Alt, Meta, a letter, a digit, or punctuation such as = , . / ; \' [ ] \\ - `, alone or combined with +, as in Shift+Tab or Meta+=.',
     { tabId, key: z.string().describe('Key or combination, e.g. Enter or Shift+Tab.') },
@@ -394,13 +452,9 @@ export async function runMcpServer({ label, theme } = {}) {
       let total = 0;
       for (const [index, file] of paths.entries()) {
         const full = path.resolve(file);
-        const data = fs.readFileSync(full);
+        const data = readFile(full, MAX_UPLOAD_BYTES - total);
         total += data.length;
-        if (total > MAX_UPLOAD_BYTES) throw new Error(`That's more than ${MAX_UPLOAD_BYTES / 1024 / 1024} MB of files.`);
-        const base64 = data.toString('base64');
-        for (let at = 0; at < base64.length; at += UPLOAD_PIECE) {
-          await call('upload_part', { uploadId, file: index, data: base64.slice(at, at + UPLOAD_PIECE), forTab: tabId });
-        }
+        await sendFile(uploadId, index, data, tabId);
         files.push({ name: path.basename(full), type: mimeType(full) });
       }
       const result = await call('upload_files', { tabId, ref, uploadId, files });
