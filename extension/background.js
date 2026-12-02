@@ -1525,11 +1525,24 @@ async function elementFrom(tabId, { expression, objectId, functionDeclaration },
   }
 }
 
-/** The element a key press goes to: the focused one (looking into shadow roots), if not the page. */
+/**
+ * The focused element, looking into shadow roots and into same-origin frames, which may hold the
+ * focus on an editable body of their own.
+ */
+const FOCUSED_NODE = `let element = document.activeElement;
+  while (element) {
+    while (element.shadowRoot?.activeElement) element = element.shadowRoot.activeElement;
+    const frame = element.tagName === 'IFRAME' || element.tagName === 'FRAME' ? element.contentDocument : null;
+    if (!frame?.activeElement) break;
+    element = frame.activeElement;
+  }`;
+
+/** The element a key press goes to: the focused one, if it isn't the page itself. */
 const FOCUSED_ELEMENT = `(() => {
-  let element = document.activeElement;
-  while (element?.shadowRoot?.activeElement) element = element.shadowRoot.activeElement;
-  return element && element !== document.body && element !== document.documentElement ? element : null;
+  ${FOCUSED_NODE}
+  if (!element) return null;
+  const page = element === element.ownerDocument.body || element === element.ownerDocument.documentElement;
+  return element.isContentEditable || !page ? element : null;
 })()`;
 
 /**
@@ -1590,17 +1603,16 @@ async function insertText(tabId, text, session = null) {
   }
 }
 
-/** The text of the focused field (looking into shadow roots), to tell whether typing landed. */
+/** The text of the focused field (through shadow roots and same-origin frames), to tell whether
+ * typing landed. */
 const FOCUSED_TEXT = `(() => {
-  let element = document.activeElement;
-  while (element?.shadowRoot?.activeElement) element = element.shadowRoot.activeElement;
+  ${FOCUSED_NODE}
   return element ? String(element.value ?? element.textContent ?? '') : '';
 })()`;
 
 /** The focused field's text, and whether it's a password field. */
 const FOCUSED_FIELD = `(() => {
-  let element = document.activeElement;
-  while (element?.shadowRoot?.activeElement) element = element.shadowRoot.activeElement;
+  ${FOCUSED_NODE}
   return { text: element ? String(element.value ?? element.textContent ?? '') : '', password: element?.type === 'password' };
 })()`;
 
@@ -2745,6 +2757,10 @@ async function pressKey(tabId, combo) {
  * The payload crosses to the page as JSON through chrome.debugger, which drops null-valued keys, so
  * a value the caller didn't give arrives as undefined: each one is set by its type, never by
  * `!== null`, or the clipboard would carry the word "undefined" as the type it lacks.
+ *
+ * `plain` is what a browser would paste into a plain field, worked out before the paste: a page that
+ * requires Trusted Types refuses to parse HTML for us, and this must not fail after the page has
+ * already been given the event.
  */
 const PASTE_EVENT = `function (payload) {
   const transfer = new DataTransfer();
@@ -2761,10 +2777,7 @@ const PASTE_EVENT = `function (payload) {
   const tag = this.tagName;
   const editable = Boolean(this.isContentEditable) || tag === 'TEXTAREA' ||
     (tag === 'INPUT' && !['button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit'].includes(this.type));
-  // What a browser would paste into a plain field when the clipboard only carries HTML.
-  const plain = typeof payload.text === 'string' ? payload.text
-    : typeof payload.html === 'string' ? new DOMParser().parseFromString(payload.html, 'text/html').body.textContent
-    : '';
+  const plain = typeof payload.plain === 'string' ? payload.plain : typeof payload.text === 'string' ? payload.text : '';
   return { handled: event.defaultPrevented, editable, contenteditable: Boolean(this.isContentEditable), plain };
 }`;
 
@@ -3251,7 +3264,7 @@ const handlers = {
 
   // A paste the page's own handler sees, as Cmd+V would give it. A handler that doesn't call
   // preventDefault leaves the insert to the browser, so Tabhand does it, as Chrome would.
-  async paste(sessionId, _label, { tabId, ref, text, html, uploadId, file }) {
+  async paste(sessionId, _label, { tabId, ref, text, html, plain: fallback, uploadId, file }) {
     await ownedTab(sessionId, tabId);
     const pasted = { text: typeof text === 'string' ? text : null, html: typeof html === 'string' ? html : null };
     if (pasted.text === null && pasted.html === null && !file) throw new Error('Give text, html or a file to paste.');
@@ -3274,7 +3287,7 @@ const handlers = {
       if (!target) throw new Error("Nothing has the focus in that tab, so there's nowhere to paste. Pass the ref of a field or editor from browser_snapshot, or click it first.");
       await cursorOnto(tabId, sessionId, target);
     }
-    const payload = { ...pasted, file: file ? { ...file, base64: (upload?.files[0] ?? []).join('') } : null };
+    const payload = { ...pasted, plain: typeof fallback === 'string' ? fallback : null, file: file ? { ...file, base64: (upload?.files[0] ?? []).join('') } : null };
     const settle = watchNavigation(tabId);
     const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: target.nodeId }, { session: target.session });
     const { result, exceptionDetails } = await send(tabId, 'Runtime.callFunctionOn', {

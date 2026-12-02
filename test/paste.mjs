@@ -2,8 +2,9 @@
 // itself gets the event, with the clipboard's data; one that doesn't gets the content inserted by
 // the browser's own path, so a plain field still fills. The clipboard has exactly the types the
 // caller gave, as a real copy does, so an app that reads one it wasn't given reads nothing rather
-// than the word "undefined". A missing file and pressing "Paste" give the agent something to do
-// instead.
+// than the word "undefined". A page may take its typing in a same-origin frame (Google Docs) and
+// may require Trusted Types with no default policy, which no part of the paste may depend on. A
+// missing file and pressing "Paste" give the agent something to do instead.
 //
 //   node test/paste.mjs
 
@@ -71,6 +72,62 @@ const githubPage = `<!doctype html><title>Issue</title><body style="font: 16px s
   <textarea id="comment" aria-label="Add a comment" style="width: 400px; height: 80px"></textarea>
   <script src="/github.js"></script>
 </body>`;
+// Google Docs: the page takes typing in a hidden same-origin frame, and its CSP requires Trusted
+// Types with no default policy, so a page that parses HTML for itself throws.
+const docsCsp =
+  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'; require-trusted-types-for 'script'";
+const docsPage = (frame, pageTitle) => `<!doctype html><title>${pageTitle}</title><body style="margin: 0; font: 16px sans-serif">
+  <p style="position: absolute; left: 20px; top: 20px; margin: 0"><textarea id="title" aria-label="Document title" style="width: 240px; height: 40px"></textarea></p>
+  <div id="sheet" style="height: 100vh; padding: 100px 60px">The page takes typing in a hidden frame, as Google Docs does.</div>
+  <iframe id="editor" title="Editor" src="${frame}" style="position: absolute; left: 480px; top: 240px; width: 520px; height: 320px; border: 1px solid #ccc"></iframe>
+  <script>
+    // As Docs does: a click on the page moves the typing into its frame; a click on the title field
+    // keeps it.
+    document.addEventListener('click', (event) => {
+      if (event.target.id !== 'title') document.getElementById('editor').focus();
+    });
+    document.getElementById('title').addEventListener('input', (event) =>
+      fetch('/report/docs-title', { method: 'POST', body: JSON.stringify({ value: event.target.value }) }).catch(() => {}));
+  </script>
+</body>`;
+const docsFramePage = `<!doctype html><title>Editor</title><body contenteditable="true" style="margin: 0; padding: 20px; font: 16px sans-serif">Start here
+  <script>
+    const report = (data) => fetch('/report/docs-paste', { method: 'POST', body: JSON.stringify(data) }).catch(() => {});
+    // The frame says when it is ready, so a test never clicks into a document that is still loading.
+    document.addEventListener('DOMContentLoaded', () =>
+      fetch('/report/docs-ready', { method: 'POST', body: JSON.stringify({ page: location.pathname }) }).catch(() => {}));
+    // As Docs' hidden frame does: it takes the paste itself and reads the clipboard.
+    document.body.addEventListener('paste', (event) => {
+      event.preventDefault();
+      const data = event.clipboardData;
+      const file = data.files[0];
+      const got = {
+        types: [...data.types].join(','),
+        text: data.getData('text/plain'),
+        html: data.getData('text/html'),
+        file: file ? file.name + ' ' + file.type + ' ' + file.size : 'none',
+        inFrame: String(window !== window.top),
+      };
+      document.body.textContent = 'types=' + got.types + ' text=' + got.text + ' html=' + got.html + ' file=' + got.file;
+      report(got);
+    });
+  </script>
+</body>`;
+const docsFrameQuietPage = `<!doctype html><title>Editor</title><head><script>
+    // An editor that leaves the insert to Tabhand, as a page without a paste handler does.
+    document.addEventListener('DOMContentLoaded', () =>
+      fetch('/report/docs-ready', { method: 'POST', body: JSON.stringify({ page: location.pathname }) }).catch(() => {}));
+    document.addEventListener('input', () =>
+      fetch('/report/docs-quiet', { method: 'POST', body: JSON.stringify({ html: document.body.innerHTML, text: document.body.textContent }) }).catch(() => {}));
+  </script></head><body contenteditable="true" style="margin: 0; min-height: 100vh; padding: 20px; font: 16px sans-serif">Start here</body>`;
+const pages = {
+  '/draft': draftPage,
+  '/github': githubPage,
+  '/docs': docsPage('/docs-frame', 'Document'),
+  '/docs-quiet': docsPage('/docs-quiet-frame', 'Quiet document'),
+  '/docs-frame': docsFramePage,
+  '/docs-quiet-frame': docsFrameQuietPage,
+};
 
 /** What the pages last reported: each endpoint keeps the newest report, whichever request lands first. */
 const state = { fields: {}, editor: {}, pasted: {}, seq: { fields: 0, editor: 0, pasted: 0 } };
@@ -112,8 +169,11 @@ const server = http.createServer((request, response) => {
     headers['content-security-policy'] =
       "default-src 'self'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; require-trusted-types-for 'script'; trusted-types default";
   }
+  // Google Docs requires Trusted Types and defines no default policy, so a page that parses HTML
+  // for itself throws.
+  if (url.pathname.startsWith('/docs')) headers['content-security-policy'] = docsCsp;
   response.writeHead(200, headers);
-  response.end(url.pathname === '/draft' ? draftPage : url.pathname === '/github' ? githubPage : page);
+  response.end(pages[url.pathname] ?? page);
 });
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const origin = `http://127.0.0.1:${server.address().port}`;
@@ -314,6 +374,84 @@ try {
   const taken = await until(() => reports['github-taken']?.taken, (value) => value !== undefined, 10);
   check('and the result says the page handled that paste itself', /The page handled the paste itself/.test(markdown.text) && taken === 'true', `${markdown.text} taken: ${taken}`);
   await call('browser_close_tab', { tabId: githubTab });
+
+  // Google Docs (docs.google.com): a click on the page moves the typing into a hidden same-origin
+  // frame, and the page's CSP requires Trusted Types with no default policy.
+  const docsTab = Number(/^Tab (\d+):/.exec((await call('browser_open_tab', { url: `${origin}/docs` })).text)?.[1]);
+  await until(() => reports['docs-ready'], (value) => value?.page === '/docs-frame');
+  // The title field is in the top document, the one whose page would parse HTML for itself.
+  await call('browser_click', { tabId: docsTab, x: 120, y: 40 });
+  const trusted = await call('browser_paste', { tabId: docsTab, html: '<p>Hello</p><p>world</p>' });
+  const titled = await until(() => reports['docs-title']?.value, (value) => value !== undefined);
+  check(
+    'HTML alone on a page that requires Trusted Types never throws, and lands as text',
+    !trusted.isError && titled === 'Hello\nworld',
+    trusted.isError ? trusted.text : JSON.stringify(titled ?? null),
+  );
+  check(
+    'and the result says Tabhand inserted the text',
+    !trusted.isError && /Tabhand inserted the text/.test(trusted.text) && trusted.text.includes('The field now reads "Hello\nworld".'),
+    trusted.text,
+  );
+
+  // As on docs.new: clicking the page body puts the focus inside its frame.
+  await call('browser_click', { tabId: docsTab, x: 200, y: 150 });
+  const frameText = await call('browser_paste', { tabId: docsTab, text: 'The frame takes this' });
+  const inFrame = await until(() => reports['docs-paste'], (value) => value?.text === 'The frame takes this');
+  check(
+    "text pasted where a same-origin frame has the focus reaches the frame's own handler",
+    !frameText.isError && inFrame?.inFrame === 'true' && inFrame.text === 'The frame takes this',
+    frameText.isError ? frameText.text : JSON.stringify(inFrame ?? null),
+  );
+  check('and the result says the page handled the paste itself', /The page handled the paste itself/.test(frameText.text), frameText.text);
+
+  const both = await call('browser_paste', { tabId: docsTab, text: 'Both parts', html: '<b>Both parts</b>' });
+  const bothSeen = await until(() => reports['docs-paste'], (value) => value?.html === '<b>Both parts</b>');
+  check(
+    'text and HTML together reach the frame as a real copy',
+    !both.isError && bothSeen?.text === 'Both parts' && bothSeen.types === 'text/plain,text/html',
+    both.isError ? both.text : JSON.stringify(bothSeen ?? null),
+  );
+
+  const richOnly = await call('browser_paste', { tabId: docsTab, html: '<p>Rich <i>text</i></p>' });
+  const richSeen = await until(() => reports['docs-paste'], (value) => value?.html === '<p>Rich <i>text</i></p>');
+  check(
+    "HTML alone reaches the frame's handler on a Trusted Types page, without an error",
+    !richOnly.isError && richSeen?.types === 'text/html' && richSeen.text === '',
+    richOnly.isError ? richOnly.text : JSON.stringify(richSeen ?? null),
+  );
+
+  const frameFile = await call('browser_paste', { tabId: docsTab, file: picture });
+  const fileSeen = await until(() => reports['docs-paste'], (value) => value?.file?.startsWith(path.basename(picture)));
+  check(
+    'an image pasted where the frame has the focus arrives as a file',
+    !frameFile.isError && fileSeen?.types === 'Files' && fileSeen.file === `${path.basename(picture)} image/png ${pictureBytes.length}`,
+    frameFile.isError ? frameFile.text : JSON.stringify(fileSeen ?? null),
+  );
+
+  // The same frame, with an editor that leaves the insert to Tabhand. The click goes into the frame
+  // itself, as a click on an editor's text does.
+  const quietTab = Number(/^Tab (\d+):/.exec((await call('browser_open_tab', { url: `${origin}/docs-quiet` })).text)?.[1]);
+  await until(() => reports['docs-ready'], (value) => value?.page === '/docs-quiet-frame');
+  await call('browser_click', { tabId: quietTab, x: 600, y: 300 });
+  const quietText = await call('browser_paste', { tabId: quietTab, text: 'The frame keeps this' });
+  const kept = await until(() => reports['docs-quiet'], (value) => value?.text?.includes('The frame keeps this'));
+  check(
+    "a frame editor that doesn't handle paste still gets the text inserted",
+    !quietText.isError && /Tabhand inserted the text/.test(quietText.text) && kept?.text?.includes('The frame keeps this'),
+    quietText.isError ? quietText.text : JSON.stringify(kept ?? null),
+  );
+  // Its editor is a contenteditable, but the page's Trusted Types refuse the HTML insert too, so the
+  // browser's plain-text paste is what lands: the content still gets in, and no error comes back.
+  const quietHtml = await call('browser_paste', { tabId: quietTab, html: '<b>Bold</b> part' });
+  const bolded = await until(() => reports['docs-quiet'], (value) => value?.text?.includes('Bold part'));
+  check(
+    'and HTML alone on that page lands as its text, without an error',
+    !quietHtml.isError && /Tabhand inserted the text/.test(quietHtml.text) && bolded?.text?.includes('Bold part'),
+    quietHtml.isError ? quietHtml.text : `${JSON.stringify(bolded ?? null)} ${quietHtml.text}`,
+  );
+  await call('browser_close_tab', { tabId: docsTab });
+  await call('browser_close_tab', { tabId: quietTab });
 
   const pasteKey = await call('browser_press_key', { tabId, key: 'Paste' });
   check(

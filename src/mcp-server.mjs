@@ -9,6 +9,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { BridgeClient, OLD_BRIDGE } from './bridge-client.mjs';
 import { detectHarness } from './harness.mjs';
+import { htmlText } from './html-text.mjs';
 import { cursorLook } from './settings.mjs';
 import { VERSION } from './version.mjs';
 import { compareVersions } from '../extension/versions.js';
@@ -363,7 +364,18 @@ export async function runMcpServer({ label, theme } = {}) {
         await sendFile(uploadId, 0, readFile(full, MAX_UPLOAD_BYTES), tabId);
         pasted = { name: path.basename(full), type: mimeType(full) };
       }
-      const result = await call('paste', { tabId, ref, text: plain, html, uploadId, ...(pasted ? { file: pasted } : {}) });
+      // What a page would paste into a plain field from HTML. Worked out here, since a page that
+      // requires Trusted Types won't parse HTML for Tabhand.
+      const fallback = plain === undefined && html !== undefined ? htmlText(html) : undefined;
+      const result = await call('paste', {
+        tabId,
+        ref,
+        text: plain,
+        html,
+        ...(fallback !== undefined ? { plain: fallback } : {}),
+        uploadId,
+        ...(pasted ? { file: pasted } : {}),
+      });
       const content = [plain !== undefined ? 'text' : null, html !== undefined ? 'HTML' : null, pasted?.name].filter(Boolean).join(', ');
       const how = result.handled
         ? 'The page handled the paste itself.'
