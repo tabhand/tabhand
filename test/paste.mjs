@@ -1,6 +1,8 @@
 // browser_paste: text, HTML and files reach a page the way Cmd+V does. A page that handles paste
 // itself gets the event, with the clipboard's data; one that doesn't gets the content inserted by
-// the browser's own path, so a plain field still fills. The clipboard has exactly the types the
+// the browser's own path, so a plain field still fills. The insert is the one a browser makes for a
+// paste, not typing, so an editor that took the paste from the event without cancelling it (Docs
+// does for plain text) can tell it apart and keep one copy. The clipboard has exactly the types the
 // caller gave, as a real copy does, so an app that reads one it wasn't given reads nothing rather
 // than the word "undefined". A page may take its typing in a same-origin frame (Google Docs) and
 // may require Trusted Types with no default policy, which no part of the paste may depend on. A
@@ -38,6 +40,7 @@ const page = `<!doctype html><title>Paste</title><body style="font: 16px sans-se
   <p><label>Headline <input id="headline"></label></p>
   <p><label>Notes <textarea id="notes"></textarea></label></p>
   <p><div id="editor" contenteditable="true" role="textbox" aria-label="Editor" style="min-height: 60px; border: 1px solid #999; padding: 8px"></div></p>
+  <div id="plain" contenteditable="true" role="textbox" aria-label="Plain editor" style="min-height: 60px; border: 1px solid #999; padding: 8px"></div>
   <p><div id="drop" tabindex="0" role="button" aria-label="Drop zone" style="min-height: 60px; border: 1px dashed #999; padding: 8px">Drop zone</div></p>
   <p id="received">Nothing pasted yet</p>
   <script>
@@ -49,6 +52,16 @@ const page = `<!doctype html><title>Paste</title><body style="font: 16px sans-se
     document.getElementById('notes').addEventListener('input', fields);
     const editor = document.getElementById('editor');
     new MutationObserver(() => report('/editor', { html: editor.innerHTML, text: editor.textContent })).observe(editor, { childList: true, subtree: true, characterData: true });
+    // A plain editor that leaves the insert to Tabhand: it records the insertion events it sees, so
+    // a paste can be told apart from typing.
+    const plain = document.getElementById('plain');
+    const plainEvents = [];
+    const notePlain = (event) => {
+      plainEvents.push(event.type + ':' + (event.inputType ?? ''));
+      report('/plain', { text: plain.textContent, events: plainEvents.join(',') });
+    };
+    plain.addEventListener('beforeinput', notePlain);
+    plain.addEventListener('input', notePlain);
     // A div that handles paste itself, as a rich editor would: it takes the event, records what it
     // got in the page, and reports the same to the test.
     document.getElementById('drop').addEventListener('paste', (event) => {
@@ -120,17 +133,51 @@ const docsFrameQuietPage = `<!doctype html><title>Editor</title><head><script>
     document.addEventListener('input', () =>
       fetch('/report/docs-quiet', { method: 'POST', body: JSON.stringify({ html: document.body.innerHTML, text: document.body.textContent }) }).catch(() => {}));
   </script></head><body contenteditable="true" style="margin: 0; min-height: 100vh; padding: 20px; font: 16px sans-serif">Start here</body>`;
+const docsTypingFramePage = `<!doctype html><title>Editor</title><body style="margin: 0; padding: 20px; font: 16px sans-serif">
+  <textarea id="box" aria-label="Typing box" style="position: absolute; left: 0; top: 0; width: 1px; height: 1px; border: 0; padding: 0; opacity: 0"></textarea>
+  <p id="doc" style="margin-top: 40px">Start here</p>
+  <script>
+    // As Docs does, the page draws the document itself and keeps its typing in a hidden box full of
+    // zero-width characters. The paste handler takes the clipboard's text without cancelling the
+    // event; typing is a new insertion, but the browser's own insert for the paste the page already
+    // took is not.
+    const box = document.getElementById('box');
+    box.value = '\\u200b\\u200b';
+    const doc = document.getElementById('doc');
+    const copies = [];
+    const report = (data) => fetch('/report/docs-model', { method: 'POST', body: JSON.stringify(data) }).catch(() => {});
+    const draw = () => (doc.textContent = copies.join(' '));
+    document.addEventListener('DOMContentLoaded', () => {
+      box.focus();
+      fetch('/report/docs-ready', { method: 'POST', body: JSON.stringify({ page: location.pathname }) }).catch(() => {});
+    });
+    for (const type of ['mousedown', 'click']) document.addEventListener(type, () => box.focus());
+    box.addEventListener('paste', (event) => {
+      copies.push(event.clipboardData.getData('text/plain'));
+      draw();
+      report({ event: 'paste', copies, box: box.value });
+    });
+    box.addEventListener('input', (event) => {
+      if (event.inputType === 'insertText') copies.push(box.value);
+      box.value = '\\u200b\\u200b';
+      draw();
+      report({ event: 'input', inputType: event.inputType, copies, box: box.value });
+    });
+  </script>
+</body>`;
 const pages = {
   '/draft': draftPage,
   '/github': githubPage,
   '/docs': docsPage('/docs-frame', 'Document'),
   '/docs-quiet': docsPage('/docs-quiet-frame', 'Quiet document'),
+  '/docs-typing': docsPage('/docs-typing-frame', 'Typing document'),
   '/docs-frame': docsFramePage,
   '/docs-quiet-frame': docsFrameQuietPage,
+  '/docs-typing-frame': docsTypingFramePage,
 };
 
 /** What the pages last reported: each endpoint keeps the newest report, whichever request lands first. */
-const state = { fields: {}, editor: {}, pasted: {}, seq: { fields: 0, editor: 0, pasted: 0 } };
+const state = { fields: {}, editor: {}, plain: {}, pasted: {}, seq: { fields: 0, editor: 0, plain: 0, pasted: 0 } };
 /** What the real-library pages last reported about themselves. */
 const reports = {};
 const server = http.createServer((request, response) => {
@@ -225,8 +272,9 @@ try {
   const headline = ref('textbox "Headline"');
   const notes = ref('textbox "Notes"');
   const editor = ref('textbox "Editor"');
+  const plainEditor = ref('textbox "Plain editor"');
   const drop = ref('"Drop zone"');
-  check('each paste target has a ref', Boolean(headline && notes && editor && drop), `${headline}, ${notes}, ${editor}, ${drop}`);
+  check('each paste target has a ref', Boolean(headline && notes && editor && plainEditor && drop), `${headline}, ${notes}, ${editor}, ${plainEditor}, ${drop}`);
 
   const unfocused = await call('browser_paste', { tabId, text: 'nowhere' });
   check(
@@ -256,6 +304,23 @@ try {
     `${shown.html ?? '(nothing)'} text: ${JSON.stringify(shown.text ?? '')}`,
   );
   check('and the result says it inserted the HTML', /Tabhand inserted the HTML/.test(rich.text), rich.text);
+
+  // A plain editor with no paste handler: the text still lands once, and the page sees the insert a
+  // browser makes for a paste rather than the one it makes for typing, since an editor that already
+  // took the paste from the event must be able to skip it.
+  const plainText = await call('browser_paste', { tabId, ref: plainEditor, text: 'Pasted once' });
+  const plainSeen = await until(() => state.plain, (value) => value?.text?.includes('Pasted once'));
+  check('text lands exactly once in a plain contenteditable', !plainText.isError && plainSeen?.text === 'Pasted once', plainSeen?.text ?? '(nothing)');
+  check(
+    "and the page sees the browser's paste insertion, not typing",
+    plainSeen?.events === 'beforeinput:insertFromPaste,input:insertFromPaste',
+    plainSeen?.events ?? '(no events)',
+  );
+  check(
+    'and the result says Tabhand inserted the text, and what the editor holds',
+    /Tabhand inserted the text/.test(plainText.text) && plainText.text.includes('The field now reads "Pasted once".'),
+    plainText.text,
+  );
 
   const pictureBytes = fs.readFileSync(picture);
   const handled = await call('browser_paste', { tabId, ref: drop, text: 'hello', html: '<b>hello</b>', file: picture });
@@ -450,8 +515,30 @@ try {
     !quietHtml.isError && /Tabhand inserted the text/.test(quietHtml.text) && bolded?.text?.includes('Bold part'),
     quietHtml.isError ? quietHtml.text : `${JSON.stringify(bolded ?? null)} ${quietHtml.text}`,
   );
+
+  // An editor that takes the paste itself without cancelling it, as Docs does for plain text: it
+  // reads the clipboard in its paste handler and draws the text, and its hidden typing box treats a
+  // keystroke as a new insertion but the browser's insert for the paste it already took as nothing
+  // new. Typing the text in would draw it a second time.
+  const typingTab = Number(/^Tab (\d+):/.exec((await call('browser_open_tab', { url: `${origin}/docs-typing` })).text)?.[1]);
+  await until(() => reports['docs-ready'], (value) => value?.page === '/docs-typing-frame');
+  await call('browser_click', { tabId: typingTab, x: 600, y: 300 });
+  const plainOnly = 'tabhand paste test, plain text. ';
+  const once = await call('browser_paste', { tabId: typingTab, text: plainOnly });
+  const landed = await until(() => reports['docs-model'], (value) => value?.event === 'input');
+  check(
+    'text pasted into an editor that took it from the paste event lands exactly once',
+    !once.isError && landed?.copies?.length === 1 && landed.copies[0] === plainOnly,
+    once.isError ? once.text : JSON.stringify(landed ?? null),
+  );
+  check(
+    'and the result quotes no invisible field contents',
+    !once.isError && !once.text.includes('The field now reads') && !once.text.includes('\u200b'),
+    once.text,
+  );
   await call('browser_close_tab', { tabId: docsTab });
   await call('browser_close_tab', { tabId: quietTab });
+  await call('browser_close_tab', { tabId: typingTab });
 
   const pasteKey = await call('browser_press_key', { tabId, key: 'Paste' });
   check(

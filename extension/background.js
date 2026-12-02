@@ -1619,6 +1619,10 @@ const FOCUSED_FIELD = `(() => {
 /** What an element holds, for telling the agent what a paste left in it. */
 const ELEMENT_FIELD = `function () { return { text: String(this.value ?? this.textContent ?? ''), password: this.type === 'password' }; }`;
 
+/** Text with nothing a person could see: whitespace, and the zero-width characters a hidden scratch
+ * field (Google Docs keeps its typing in one) holds. */
+const NO_VISIBLE_TEXT = /^[\s\u200b-\u200f\u2060\ufeff]*$/u;
+
 /** A note for the agent when the field doesn't hold what it typed: the page trimmed, reformatted or
  * refused it. */
 async function typedNotes(tabId, typed, session = null) {
@@ -2752,7 +2756,15 @@ async function pressKey(tabId, combo) {
 
 /**
  * Runs on the target: the paste event a page's own handler sees, with the clipboard's text, HTML and
- * file. The page gets the first say, as with Cmd+V; `handled` says whether it took it.
+ * file, and then the insert a browser makes when the page leaves it to the browser. The page gets
+ * the first say, as with Cmd+V; `handled` says whether it took the paste and `inserted` what
+ * Tabhand put there.
+ *
+ * A real Chrome follows an uncancelled paste with a cancelable `beforeinput` and then an `input`,
+ * both carrying the clipboard's data and the inputType "insertFromPaste". An editor that took the
+ * paste from the event (Google Docs does for plain text) tells that apart from typing
+ * ("insertText") and skips the insert it has already made, so the fallback gives it the same
+ * sequence a browser would, and never types the text in.
  *
  * The payload crosses to the page as JSON through chrome.debugger, which drops null-valued keys, so
  * a value the caller didn't give arrives as undefined: each one is set by its type, never by
@@ -2762,7 +2774,8 @@ async function pressKey(tabId, combo) {
  * requires Trusted Types refuses to parse HTML for us, and this must not fail after the page has
  * already been given the event.
  */
-const PASTE_EVENT = `function (payload) {
+const PASTE = `function (payload) {
+  const doc = this.ownerDocument;
   const transfer = new DataTransfer();
   if (typeof payload.text === 'string') transfer.setData('text/plain', payload.text);
   if (typeof payload.html === 'string') transfer.setData('text/html', payload.html);
@@ -2772,17 +2785,84 @@ const PASTE_EVENT = `function (payload) {
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
     transfer.items.add(new File([bytes], payload.file.name, { type: payload.file.type }));
   }
-  const event = new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true, composed: true });
-  this.dispatchEvent(event);
+  const paste = new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true, composed: true });
+  this.dispatchEvent(paste);
+
   const tag = this.tagName;
   const editable = Boolean(this.isContentEditable) || tag === 'TEXTAREA' ||
     (tag === 'INPUT' && !['button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit'].includes(this.type));
+  const contenteditable = Boolean(this.isContentEditable);
   const plain = typeof payload.plain === 'string' ? payload.plain : typeof payload.text === 'string' ? payload.text : '';
-  return { handled: event.defaultPrevented, editable, contenteditable: Boolean(this.isContentEditable), plain };
-}`;
+  const text = typeof payload.text === 'string' ? payload.text : plain;
+  const result = { handled: paste.defaultPrevented, editable, contenteditable, inserted: null };
+  if (result.handled || !editable) return result;
 
-/** Runs on the editable: puts HTML where the caret is, as the browser's own paste would. */
-const INSERT_HTML = `function (html) { return document.execCommand('insertHTML', false, html); }`;
+  const beforeinput = new InputEvent('beforeinput', { inputType: 'insertFromPaste', dataTransfer: transfer, bubbles: true, cancelable: true, composed: true });
+  // A page that takes the insert here has the content already, as an editor that reads a paste's
+  // clipboard and the insert that follows it does.
+  if (!this.dispatchEvent(beforeinput)) {
+    result.handled = true;
+    return result;
+  }
+
+  // The whole text goes in at the caret at once, as a paste does, and the events below are the ones
+  // a browser fires around that insert: no key is pressed and nothing is typed.
+  const insert = (value) => {
+    if (contenteditable) {
+      const selection = doc.getSelection();
+      let range = selection && selection.rangeCount ? selection.getRangeAt(0) : null;
+      if (!range || !this.contains(range.commonAncestorContainer)) {
+        range = doc.createRange();
+        range.selectNodeContents(this);
+        range.collapse(false);
+      }
+      range.deleteContents();
+      const fragment = doc.createDocumentFragment();
+      String(value).split(/\\r?\\n/).forEach((line, index) => {
+        if (index) fragment.append(doc.createElement('br'));
+        if (line) fragment.append(doc.createTextNode(line));
+      });
+      const last = fragment.lastChild;
+      range.insertNode(fragment);
+      if (!last) return false;
+      range.setStartAfter(last);
+      range.collapse(true);
+      if (selection) {
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+      return true;
+    }
+    let field = String(value);
+    try {
+      // A field takes no more than its maxlength, and a field type without a selection (number,
+      // email) takes the text at the end, as script-set text does.
+      const limit = typeof this.maxLength === 'number' ? this.maxLength : -1;
+      if (limit >= 0) {
+        const start = this.selectionStart ?? field.length;
+        const end = this.selectionEnd ?? start;
+        field = field.slice(0, Math.max(0, limit - (String(this.value).length - (end - start))));
+      }
+      if (!field) return false;
+      this.setRangeText(field, this.selectionStart ?? String(this.value).length, this.selectionEnd ?? String(this.value).length, 'end');
+    } catch {
+      if (!field) return false;
+      this.value = String(this.value) + field;
+    }
+    return true;
+  };
+
+  if (contenteditable && typeof payload.html === 'string') {
+    try {
+      if (doc.execCommand('insertHTML', false, payload.html)) result.inserted = 'html';
+    } catch {}
+  }
+  if (!result.inserted && text !== '' && insert(text)) result.inserted = 'text';
+  if (result.inserted) {
+    this.dispatchEvent(new InputEvent('input', { inputType: 'insertFromPaste', dataTransfer: transfer, bubbles: true, composed: true }));
+  }
+  return result;
+}`;
 
 // ---------------------------------------------------------------- commands
 
@@ -3292,36 +3372,21 @@ const handlers = {
     const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: target.nodeId }, { session: target.session });
     const { result, exceptionDetails } = await send(tabId, 'Runtime.callFunctionOn', {
       objectId: object.objectId,
-      functionDeclaration: PASTE_EVENT,
+      functionDeclaration: PASTE,
       arguments: [{ value: payload }],
       returnByValue: true,
     }, { patient: true, session: target.session });
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description?.split('\n')[0] ?? exceptionDetails.text);
-    const { handled, editable, contenteditable, plain } = result.value;
-    let inserted = null;
-    if (!handled && editable) {
-      // A contenteditable keeps HTML's formatting; everything else takes the text a browser would.
-      if (contenteditable && pasted.html !== null) {
-        const { result: done } = await send(tabId, 'Runtime.callFunctionOn', {
-          objectId: object.objectId,
-          functionDeclaration: INSERT_HTML,
-          arguments: [{ value: pasted.html }],
-          returnByValue: true,
-        }, { session: target.session });
-        if (done.value) inserted = 'html';
-      }
-      if (!inserted && (pasted.text !== null || plain)) {
-        await insertText(tabId, pasted.text ?? plain, target.session);
-        inserted = 'text';
-      }
-    }
+    const { handled, editable, inserted } = result.value;
     const navigated = await settle();
     let field;
     if (editable) {
       try {
         const { result: held } = await send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: ELEMENT_FIELD, returnByValue: true }, { session: target.session });
         const { text: value, password } = held.value;
-        if (!password) field = value.length > 200 ? `${value.slice(0, 200)}…` : value;
+        // A hidden scratch field holds zero-width characters (Google Docs keeps its typing in one),
+        // which say nothing to an agent that can't see the page, so the note is left out.
+        if (!password && !NO_VISIBLE_TEXT.test(value)) field = value.length > 200 ? `${value.slice(0, 200)}…` : value;
       } catch {}
     }
     return {
