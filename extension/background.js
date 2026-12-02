@@ -2917,14 +2917,14 @@ async function readFrames(tabId, topNodes) {
  * map, a virtualised grid), which the accessibility tree barely describes. A page whose canvas
  * covers most of the window counts as drawn: its picture is the content, not an empty app.
  */
-async function takeSnapshot(tabId, narrow = {}) {
+async function takeSnapshot(tabId, narrow = {}, links = false) {
   const page = loads.get(tabId);
   const loaderId = page?.loaderId;
   await ensureFrameTargets(tabId);
   const { nodes } = await send(tabId, 'Accessibility.getFullAXTree');
   const { clickable, draggable } = await pointerElements(tabId);
   const frames = await readFrames(tabId, nodes);
-  const { outline, drawn, refs } = renderSnapshot(nodes, { clickable, draggable, frames }, narrow);
+  const { outline, drawn, refs } = renderSnapshot(nodes, { clickable, draggable, frames, links }, narrow);
   const look = await canvasLook(tabId);
   // A narrowed outline is short by design, so only a whole page's short outline says the tree is thin.
   const thin = !narrow.find && !narrow.interactiveOnly && outline.split('\n').filter((line) => line.trim()).length <= 2;
@@ -2942,10 +2942,10 @@ const EMPTY_WAIT_MS = 5_000;
  * accessibility tree of a loaded page is empty: read it again for a few seconds, and take what the
  * last read has if nothing ever appears.
  */
-async function drawnSnapshot(tabId, narrow, last) {
+async function drawnSnapshot(tabId, narrow, last, links) {
   for (const until = Date.now() + EMPTY_WAIT_MS; Date.now() < until; ) {
     await sleep(250);
-    const reading = takeSnapshot(tabId, narrow);
+    const reading = takeSnapshot(tabId, narrow, links);
     const page = await Promise.race([reading, sleep(Math.max(1, until - Date.now())).then(() => null)]);
     if (page === null) {
       reading.catch(() => {});
@@ -3028,26 +3028,28 @@ const handlers = {
     return { ...(await describe(tabId)), ...(loading ? { loading } : {}) };
   },
 
-  async snapshot(sessionId, _label, { tabId, find, interactiveOnly }) {
+  async snapshot(sessionId, _label, { tabId, find, interactiveOnly, links }) {
     await ownedTab(sessionId, tabId);
     const narrow = { find: typeof find === 'string' && find.trim() ? find.trim() : undefined, interactiveOnly: Boolean(interactiveOnly) };
+    const showLinks = Boolean(links);
     // Chrome holds the outline of a page whose server hasn't answered until it does.
-    const reading = takeSnapshot(tabId, narrow);
+    const reading = takeSnapshot(tabId, narrow, showLinks);
     const first = await Promise.race([reading, sleep(SNAPSHOT_WAIT_MS).then(() => null)]);
     if (first === null) {
       reading.catch(() => {});
-      return { ...(await describe(tabId)), snapshot: '(The page is still loading and has nothing to read yet. Take another snapshot in a few seconds.)', narrowed: true, loading: true };
+      return { ...(await describe(tabId)), snapshot: '(The page is still loading and has nothing to read yet. Take another snapshot in a few seconds.)', narrowed: true, loading: true, links: showLinks };
     }
     // A page that has loaded can still be drawing its first screen; see drawnSnapshot.
-    const page = first.drawn ? first : await drawnSnapshot(tabId, narrow, first);
+    const page = first.drawn ? first : await drawnSnapshot(tabId, narrow, first, showLinks);
     if (!page.drawn) {
       return {
         ...(await describe(tabId)),
         snapshot: '(The page has loaded but shows nothing yet; its app may still be drawing. Take another snapshot in a few seconds.)',
         narrowed: Boolean(narrow.find || narrow.interactiveOnly),
+        links: showLinks,
       };
     }
-    return { ...(await describe(tabId)), snapshot: page.outline, narrowed: Boolean(narrow.find || narrow.interactiveOnly) };
+    return { ...(await describe(tabId)), snapshot: page.outline, narrowed: Boolean(narrow.find || narrow.interactiveOnly), links: showLinks };
   },
 
   async click(sessionId, _label, { tabId, ref, text, x, y, debugCursor, button = 'left', double = false }) {

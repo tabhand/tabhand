@@ -29,6 +29,7 @@ const HAS_VALUE = new Set(['combobox', 'searchbox', 'slider', 'spinbutton', 'tex
 const TRANSPARENT = new Set(['generic', 'none', 'presentation', 'LineBreak', 'InlineTextBox', 'LabelText', 'Section']);
 const STATES = ['checked', 'expanded', 'selected', 'pressed', 'disabled', 'required', 'invalid'];
 const MAX_CHARS = 40_000;
+const MAX_URL_CHARS = 150;
 
 const clean = (text, max = 150) => {
   const value = String(text ?? '').replace(/\s+/g, ' ').trim();
@@ -60,6 +61,34 @@ function textInside(node, byId, max = 150) {
 }
 
 const focusable = (node) => (node.properties ?? []).some((p) => p.name === 'focusable' && p.value?.value === true);
+
+/** The origin of the document a tree was read from, from its root node: a link to the same origin
+ * is shown as its path, and a link elsewhere as its whole address. Null when the tree doesn't say. */
+function documentOrigin(root) {
+  const url = (root?.properties ?? []).find((property) => property.name === 'url')?.value?.value;
+  if (typeof url !== 'string') return null;
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+}
+
+/** Where a link goes, for the line's end: its path within its own document's site, or the whole
+ * address for another site. A javascript: link goes nowhere, so it shows nothing. */
+function linkAddress(node, origin) {
+  const url = (node.properties ?? []).find((property) => property.name === 'url')?.value?.value;
+  if (typeof url !== 'string' || !url) return '';
+  let target;
+  try {
+    target = new URL(url);
+  } catch {
+    return '';
+  }
+  if (target.protocol === 'javascript:') return '';
+  const shown = origin && target.origin === origin ? `${target.pathname}${target.search}${target.hash}` : target.href;
+  return clean(shown, MAX_URL_CHARS);
+}
 
 /** clickable, draggable: DOM backend node ids of plain elements the page made clickable, or draggable. */
 /**
@@ -121,10 +150,12 @@ export function narrowSnapshot(text, { find, interactiveOnly } = {}) {
  * `refs` says what each ref named, so a page that re-renders an element can be searched for it
  * again: its accessibility role and name, and where it sat among the document's elements with
  * the same role and name.
+ * With `links`, each link's line ends with where it goes: its path within its own document's site,
+ * or the whole address for another site.
  * @returns {{ outline: string, drawn: boolean, refs: Map<string, { role: string, name: string,
  *   index: number|null, count: number|null, kind?: string, label?: string }> }}
  */
-export function renderSnapshot(nodes, { clickable = new Set(), draggable = new Set(), frames = null } = {}, narrow = {}) {
+export function renderSnapshot(nodes, { clickable = new Set(), draggable = new Set(), frames = null, links = false } = {}, narrow = {}) {
   const refs = new Map();
   if (!nodes?.length) return { outline: '(empty page)', drawn: false, refs };
   // Narrowed, the whole page is read first (within reason), so a match far down still turns up.
@@ -151,6 +182,9 @@ export function renderSnapshot(nodes, { clickable = new Set(), draggable = new S
   // clickable elements, at startDepth, with refPrefix in front of every ref.
   const renderDocument = (docNodes, { startDepth = 0, refPrefix = '', session = '', clickable, draggable } = {}) => {
     const byId = new Map(docNodes.map((node) => [node.nodeId, node]));
+    // A link to this document's own site shows as its path; one elsewhere as its whole address.
+    const root = docNodes.find((node) => !node.parentId) ?? docNodes[0];
+    const origin = links ? documentOrigin(root) : null;
     // Whether anything inside a node has a ref of its own: then that's what to click, and a card
     // around it needn't be one more clickable.
     const refInside = new Map();
@@ -229,6 +263,10 @@ export function renderSnapshot(nodes, { clickable = new Set(), draggable = new S
       const hasRef = Boolean(node.backendDOMNodeId && (ACTIONABLE.has(role) || properties.get('focusable') === true));
       const ref = hasRef ? `${refPrefix}e${node.backendDOMNodeId}` : null;
       if (ref) line += ` [ref=${ref}]`;
+      if (links && role === 'link') {
+        const address = linkAddress(node, origin);
+        if (address) line += ` → ${address}`;
+      }
       if (push(line) && ref) remember(ref, node, { label: name });
 
       // An Iframe node opens the document inside it, when that document is a frame of its own.
@@ -250,7 +288,6 @@ export function renderSnapshot(nodes, { clickable = new Set(), draggable = new S
       for (const child of children) walk(child, depth + 1, name, inRef || hasRef);
     };
 
-    const root = docNodes.find((node) => !node.parentId) ?? docNodes[0];
     walk(root, startDepth, '');
   };
 

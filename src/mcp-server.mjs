@@ -249,13 +249,20 @@ export async function runMcpServer({ label, theme } = {}) {
         .optional()
         .describe('Only the parts of the page that contain this text (any case), with what they sit in and what they hold, like a table row with its cells and buttons.'),
       interactiveOnly: z.boolean().optional().describe('Only what you can act on (links, buttons, fields and anything else with a ref), plus the headings, as a flat list.'),
+      links: z
+        .boolean()
+        .optional()
+        .describe('Also show where each link goes: after its line, its path within this site, or its whole address for another site. Off by default, since it makes the outline longer.'),
     },
     async (args) => {
       const result = await call('snapshot', args);
       let outline = result.snapshot;
       // An older Tabhand in Chrome sends the whole page, cut at its limit: narrow what came.
       if ((args.find?.trim() || args.interactiveOnly) && !result.narrowed) outline = narrowSnapshot(outline, { find: args.find?.trim(), interactiveOnly: args.interactiveOnly });
-      return text(`${tabLine(result)}\n\n${outline}`);
+      // A Tabhand in Chrome from before link addresses ignores the option: the result says so,
+      // rather than leaving the agent to wonder where the addresses went.
+      const linksNote = args.links && !result.links ? `\n\n${newerExtension('Showing link addresses')}` : '';
+      return text(`${tabLine(result)}\n\n${outline}${linksNote}`);
     },
     { readOnlyHint: true },
   );
