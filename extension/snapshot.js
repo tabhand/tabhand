@@ -31,6 +31,11 @@ const STATES = ['checked', 'expanded', 'selected', 'pressed', 'disabled', 'requi
 const MAX_CHARS = 40_000;
 const MAX_URL_CHARS = 150;
 
+/** Roles Chrome gives an <iframe>. A frame marked role="presentation" (Stripe's card fields, for
+ * one) is IframePresentational, and its document is just as much a frame to read. */
+const FRAME_ROLES = new Set(['Iframe', 'iframe', 'IframePresentational']);
+export const isFrameRole = (role) => FRAME_ROLES.has(role);
+
 const clean = (text, max = 150) => {
   const value = String(text ?? '').replace(/\s+/g, ' ').trim();
   return value.length > max ? `${value.slice(0, max)}…` : value;
@@ -270,7 +275,7 @@ export function renderSnapshot(nodes, { clickable = new Set(), draggable = new S
       if (push(line) && ref) remember(ref, node, { label: name });
 
       // An Iframe node opens the document inside it, when that document is a frame of its own.
-      if (role === 'Iframe' || role === 'iframe') {
+      if (isFrameRole(role)) {
         const frameId = frameIds.get(session)?.get(node.backendDOMNodeId);
         const entry = frameId ? frameEntries.get(session)?.get(frameId) : null;
         if (entry) {

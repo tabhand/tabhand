@@ -53,9 +53,14 @@ const otherPage = `<!doctype html><title>Second frame</title>
   <script>document.getElementById('second').addEventListener('click', () => { document.getElementById('state').textContent = 'state: second clicked'; });</script>
 </body>`;
 
+// A card field the way Stripe embeds one: a cross-origin frame marked role="presentation".
+const cardPage = `<!doctype html><title>Card field</title>
+<body style="font: 16px sans-serif"><input aria-label="Card holder" id="holder"></body>`;
+
 const frameServer = http.createServer((request, response) => {
   response.writeHead(200, { 'content-type': 'text/html' });
-  if (request.url.startsWith('/nested')) response.end(nestedPage);
+  if (request.url.startsWith('/card')) response.end(cardPage);
+  else if (request.url.startsWith('/nested')) response.end(nestedPage);
   else if (request.url.startsWith('/other')) response.end(otherPage);
   else response.end(framePage);
 });
@@ -63,8 +68,13 @@ const frameServer = http.createServer((request, response) => {
 // those are two sites, so Chrome gives the frame a process (and a debugger session) of its own.
 await new Promise((resolve) => frameServer.listen(0, resolve));
 const frameOrigin = `http://localhost:${frameServer.address().port}`;
-const topServer = http.createServer((_request, response) => {
+const topServer = http.createServer((request, response) => {
   response.writeHead(200, { 'content-type': 'text/html' });
+  if (request.url.startsWith('/presentational')) {
+    response.end(`<!doctype html><title>Shop</title><body><h1>Shop</h1>
+      <iframe role="presentation" title="Secure card frame" src="${frameOrigin}/card" style="width: 400px; height: 80px"></iframe></body>`);
+    return;
+  }
   response.end(`<!doctype html><title>Checkout page</title>
   <body style="font: 16px sans-serif; padding: 20px">
     <h1>Checkout page</h1>
@@ -201,6 +211,16 @@ try {
   check('the frame that replaced it reads and works with fresh refs', secondClick.ok && /state: second clicked/.test(snapshot), secondClick.ok ? /state:[^\n]*/.exec(snapshot)?.[0] : secondClick.error);
 
   await bridge.request('close_tab', { tabId });
+
+  // Stripe marks its card frames role="presentation", which Chrome calls IframePresentational.
+  const shop = await bridge.request('open_tab', { url: `${topUrl}presentational` });
+  const shopSnapshot = await untilText(shop.tabId, 'Card holder');
+  const holderRef = refIn(shopSnapshot, 'textbox "Card holder"');
+  check('a frame marked role="presentation" is read like any other frame', /IframePresentational/.test(shopSnapshot) && Boolean(frameOf(holderRef)), shopSnapshot);
+  const holderTyped = holderRef ? await attempt('type', { tabId: shop.tabId, ref: holderRef, text: 'Ada Lovelace' }) : { ok: false, error: 'no ref for the card field' };
+  const afterTyping = holderTyped.ok ? await lookAt(shop.tabId) : '';
+  check('and its field takes typing by its frame ref', holderTyped.ok && /textbox "Card holder" value="Ada Lovelace"/.test(afterTyping), holderTyped.ok ? /textbox "Card holder"[^\n]*/.exec(afterTyping)?.[0] : holderTyped.error);
+  await bridge.request('close_tab', { tabId: shop.tabId });
 } catch (error) {
   check('test run', false, error.stack);
 } finally {

@@ -7,7 +7,7 @@
 
 import { badgeImage, tabhandBadge } from './badge.js';
 import { tabhandCursor } from './cursor.js';
-import { cleanName, renderSnapshot } from './snapshot.js';
+import { cleanName, isFrameRole, renderSnapshot } from './snapshot.js';
 import { cleanLook, themeFor } from './themes.js';
 import { helperOutdated, oldHelperNote } from './versions.js';
 import * as windows from './windows.js';
@@ -2857,7 +2857,7 @@ async function readFrames(tabId, topNodes) {
     const map = new Map();
     for (const node of nodes) {
       const role = node.role?.value;
-      if ((role !== 'Iframe' && role !== 'iframe') || !node.backendDOMNodeId) continue;
+      if (!isFrameRole(role) || !node.backendDOMNodeId) continue;
       try {
         const { node: described } = await send(tabId, 'DOM.describeNode', { backendNodeId: node.backendDOMNodeId }, { session });
         if (described.frameId) map.set(node.backendDOMNodeId, described.frameId);
