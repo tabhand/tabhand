@@ -1,7 +1,9 @@
 // browser_paste: text, HTML and files reach a page the way Cmd+V does. A page that handles paste
 // itself gets the event, with the clipboard's data; one that doesn't gets the content inserted by
-// the browser's own path, so a plain field still fills. A missing file and pressing "Paste" give
-// the agent something to do instead.
+// the browser's own path, so a plain field still fills. The clipboard has exactly the types the
+// caller gave, as a real copy does, so an app that reads one it wasn't given reads nothing rather
+// than the word "undefined". A missing file and pressing "Paste" give the agent something to do
+// instead.
 //
 //   node test/paste.mjs
 
@@ -12,10 +14,25 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { build } from 'esbuild';
 import { launchTestBrowser, sleep } from './harness.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const picture = path.join(root, 'extension', 'icons', '128.png');
+
+/** A page's script, bundled from the npm package the real site runs. */
+const bundle = async (entry) =>
+  (
+    await build({
+      entryPoints: [path.join(root, 'test', 'fixtures', 'paste', entry)],
+      bundle: true,
+      format: 'iife',
+      write: false,
+      define: { 'process.env.NODE_ENV': '"production"', global: 'globalThis' },
+    })
+  ).outputFiles[0].text;
+const [draftScript, githubScript] = await Promise.all([bundle('draft.jsx'), bundle('github.js')]);
+
 const page = `<!doctype html><title>Paste</title><body style="font: 16px sans-serif; padding: 40px">
   <p><label>Headline <input id="headline"></label></p>
   <p><label>Notes <textarea id="notes"></textarea></label></p>
@@ -45,9 +62,20 @@ const page = `<!doctype html><title>Paste</title><body style="font: 16px sans-se
     });
   </script>
 </body>`;
+// The pages that run a real library, as X's composer and GitHub's comment box do.
+const draftPage = `<!doctype html><title>Composer</title><body style="font: 16px sans-serif; padding: 40px">
+  <div id="composer"></div>
+  <script src="/draft.js"></script>
+</body>`;
+const githubPage = `<!doctype html><title>Issue</title><body style="font: 16px sans-serif; padding: 40px">
+  <textarea id="comment" aria-label="Add a comment" style="width: 400px; height: 80px"></textarea>
+  <script src="/github.js"></script>
+</body>`;
 
 /** What the pages last reported: each endpoint keeps the newest report, whichever request lands first. */
 const state = { fields: {}, editor: {}, pasted: {}, seq: { fields: 0, editor: 0, pasted: 0 } };
+/** What the real-library pages last reported about themselves. */
+const reports = {};
 const server = http.createServer((request, response) => {
   const url = new URL(request.url, 'http://localhost');
   if (request.method === 'POST') {
@@ -55,6 +83,13 @@ const server = http.createServer((request, response) => {
     request.setEncoding('utf8');
     request.on('data', (chunk) => (body += chunk));
     request.on('end', () => {
+      if (url.pathname.startsWith('/report/')) {
+        try {
+          reports[url.pathname.slice('/report/'.length)] = JSON.parse(body);
+        } catch {}
+        response.end('ok');
+        return;
+      }
       const data = Object.fromEntries(new URLSearchParams(body));
       const where = url.pathname.slice(1);
       if (state[where] && Number(data.seq) >= state.seq[where]) {
@@ -65,8 +100,20 @@ const server = http.createServer((request, response) => {
     });
     return;
   }
-  response.writeHead(200, { 'content-type': 'text/html' });
-  response.end(page);
+  if (url.pathname === '/draft.js' || url.pathname === '/github.js') {
+    response.writeHead(200, { 'content-type': 'text/javascript' });
+    response.end(url.pathname === '/draft.js' ? draftScript : githubScript);
+    return;
+  }
+  const headers = { 'content-type': 'text/html' };
+  // GitHub sends a strict CSP that also enforces Trusted Types, so the page that runs its paste
+  // library is served under one.
+  if (url.pathname === '/github') {
+    headers['content-security-policy'] =
+      "default-src 'self'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; require-trusted-types-for 'script'; trusted-types default";
+  }
+  response.writeHead(200, headers);
+  response.end(url.pathname === '/draft' ? draftPage : url.pathname === '/github' ? githubPage : page);
 });
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const origin = `http://127.0.0.1:${server.address().port}`;
@@ -90,6 +137,16 @@ const until = async (read, ok, tries = 50) => {
     value = read();
   }
   return value;
+};
+/** A ref from a fresh snapshot, once the page has painted it. */
+const refOn = async (tabId, pattern, tries = 20) => {
+  for (let i = 0; i < tries; i++) {
+    const snapshot = await call('browser_snapshot', { tabId });
+    const found = new RegExp(`${pattern}[^\\n]*\\[ref=(e\\d+)\\]`).exec(snapshot.text)?.[1];
+    if (found) return found;
+    await sleep(150);
+  }
+  return undefined;
 };
 
 try {
@@ -161,6 +218,102 @@ try {
   const missing = path.join(path.dirname(picture), `missing-${crypto.randomUUID()}.png`);
   const noFile = await call('browser_paste', { tabId, ref: drop, file: missing });
   check('a missing file fails with the path it looked at', noFile.isError && noFile.text.includes(`No file at ${missing}.`), noFile.text);
+
+  // A copy carries only what was copied: an app that asks for the type it wasn't given reads
+  // nothing, not the word "undefined".
+  const dropText = await call('browser_paste', { tabId, ref: drop, text: 'only text' });
+  const onlyText = await until(() => state.pasted, (value) => value.text === 'only text');
+  check(
+    'text alone arrives as text/plain only, as a real copy does',
+    !dropText.isError && onlyText.types === 'text/plain' && onlyText.html === '',
+    JSON.stringify(onlyText),
+  );
+
+  // X's post box is a Draft.js editor, which inserts whatever HTML the clipboard carries.
+  const draftTab = Number(/^Tab (\d+):/.exec((await call('browser_open_tab', { url: `${origin}/draft` })).text)?.[1]);
+  const composer = await refOn(draftTab, 'textbox "Post text"');
+  check('the Draft.js composer has a ref', Boolean(composer), composer);
+  const wrote = await call('browser_paste', { tabId: draftTab, ref: composer, text: 'tabhand paste test, plain text.' });
+  const draftEvent = await until(() => reports['draft-event'], (value) => value?.text === 'tabhand paste test, plain text.');
+  check(
+    'a Draft.js composer is given the text and no HTML of its own accord',
+    draftEvent?.types === 'text/plain' && draftEvent.html === '',
+    JSON.stringify(draftEvent ?? null),
+  );
+  const composed = await until(() => reports.draft, (value) => value?.text !== undefined);
+  check(
+    'and the composer holds that text, not the word undefined',
+    composed?.text === 'tabhand paste test, plain text.',
+    JSON.stringify(composed ?? null),
+  );
+  check(
+    'and the result says the page handled the paste and what it holds',
+    /The page handled the paste itself/.test(wrote.text) && wrote.text.includes('The field now reads "tabhand paste test, plain text.".'),
+    wrote.text,
+  );
+
+  // A composer of its own for the HTML, so its text starts empty.
+  const richTab = Number(/^Tab (\d+):/.exec((await call('browser_open_tab', { url: `${origin}/draft` })).text)?.[1]);
+  const richComposer = await refOn(richTab, 'textbox "Post text"');
+  delete reports.draft;
+  const draftHtml = await call('browser_paste', { tabId: richTab, ref: richComposer, html: '<b>bold part</b> and <i>italic part</i>' });
+  const drafted = await until(() => reports.draft, (value) => value?.text !== undefined);
+  check(
+    'HTML pasted into a Draft.js composer arrives as its text',
+    !draftHtml.isError && drafted?.text === 'bold part and italic part',
+    JSON.stringify(drafted ?? null),
+  );
+  const beforeFile = reports.draft?.text;
+  delete reports['draft-event'];
+  const draftFile = await call('browser_paste', { tabId: richTab, ref: richComposer, file: picture });
+  const fileEvent = await until(() => reports['draft-event'], (value) => value?.files?.startsWith(path.basename(picture)));
+  check(
+    'an image alone reaches a Draft.js composer as a file and nothing else',
+    !draftFile.isError &&
+      fileEvent?.types === 'Files' &&
+      fileEvent.files === `${path.basename(picture)} image/png` &&
+      fileEvent.text === '' &&
+      fileEvent.html === '',
+    JSON.stringify(fileEvent ?? null),
+  );
+  // Nothing is inserted for an image, so the composer keeps what it had: never the word undefined.
+  const afterFile = await until(() => reports.draft?.text, (value) => value !== beforeFile, 15);
+  check('and the composer did not gain the word undefined', !String(afterFile ?? '').includes('undefined'), JSON.stringify(afterFile ?? null));
+  await call('browser_close_tab', { tabId: richTab });
+  await call('browser_close_tab', { tabId: draftTab });
+
+  // GitHub's comment box is a textarea with @github/paste-markdown, under a strict CSP that also
+  // enforces Trusted Types.
+  const githubTab = Number(/^Tab (\d+):/.exec((await call('browser_open_tab', { url: `${origin}/github` })).text)?.[1]);
+  const comment = await refOn(githubTab, 'textbox "Add a comment"');
+  check('the comment box has a ref', Boolean(comment), comment);
+  const htmlOnly = await call('browser_paste', { tabId: githubTab, ref: comment, html: '<b>bold</b> and <a href="https://tabhand.dev">a link</a>' });
+  const seenByPage = await until(() => reports['github-paste'], (value) => value?.html?.includes('a link'));
+  check(
+    "GitHub's paste handler is given the HTML alone, with no text/plain to read",
+    seenByPage?.types === 'text/html' &&
+      seenByPage.text === '' &&
+      seenByPage.html === '<b>bold</b> and <a href="https://tabhand.dev">a link</a>',
+    JSON.stringify(seenByPage ?? null),
+  );
+  const filled = await until(() => reports.github, (value) => value?.value?.includes('bold and a link'));
+  check('HTML alone pasted into a textarea leaves its text', filled?.value === 'bold and a link', JSON.stringify(filled ?? null));
+  check(
+    'and the result says Tabhand inserted the text, and what the field holds',
+    /Tabhand inserted the text/.test(htmlOnly.text) && htmlOnly.text.includes('The field now reads "bold and a link".'),
+    htmlOnly.text,
+  );
+  delete reports['github-taken'];
+  const markdown = await call('browser_paste', { tabId: githubTab, ref: comment, text: 'a link', html: '<a href="https://tabhand.dev">a link</a>' });
+  const converted = await until(() => reports.github, (value) => value?.value?.includes('[a link](https://tabhand.dev/)'));
+  check(
+    "text and HTML together let GitHub's paste handler make a markdown link",
+    !markdown.isError && converted?.value?.includes('[a link](https://tabhand.dev/)'),
+    JSON.stringify(converted ?? null),
+  );
+  const taken = await until(() => reports['github-taken']?.taken, (value) => value !== undefined, 10);
+  check('and the result says the page handled that paste itself', /The page handled the paste itself/.test(markdown.text) && taken === 'true', `${markdown.text} taken: ${taken}`);
+  await call('browser_close_tab', { tabId: githubTab });
 
   const pasteKey = await call('browser_press_key', { tabId, key: 'Paste' });
   check(

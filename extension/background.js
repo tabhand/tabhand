@@ -2741,11 +2741,15 @@ async function pressKey(tabId, combo) {
 /**
  * Runs on the target: the paste event a page's own handler sees, with the clipboard's text, HTML and
  * file. The page gets the first say, as with Cmd+V; `handled` says whether it took it.
+ *
+ * The payload crosses to the page as JSON through chrome.debugger, which drops null-valued keys, so
+ * a value the caller didn't give arrives as undefined: each one is set by its type, never by
+ * `!== null`, or the clipboard would carry the word "undefined" as the type it lacks.
  */
 const PASTE_EVENT = `function (payload) {
   const transfer = new DataTransfer();
-  if (payload.text !== null) transfer.setData('text/plain', payload.text);
-  if (payload.html !== null) transfer.setData('text/html', payload.html);
+  if (typeof payload.text === 'string') transfer.setData('text/plain', payload.text);
+  if (typeof payload.html === 'string') transfer.setData('text/html', payload.html);
   if (payload.file) {
     const binary = atob(payload.file.base64);
     const bytes = new Uint8Array(binary.length);
@@ -2758,8 +2762,8 @@ const PASTE_EVENT = `function (payload) {
   const editable = Boolean(this.isContentEditable) || tag === 'TEXTAREA' ||
     (tag === 'INPUT' && !['button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit'].includes(this.type));
   // What a browser would paste into a plain field when the clipboard only carries HTML.
-  const plain = payload.text !== null ? payload.text
-    : payload.html !== null ? new DOMParser().parseFromString(payload.html, 'text/html').body.textContent
+  const plain = typeof payload.text === 'string' ? payload.text
+    : typeof payload.html === 'string' ? new DOMParser().parseFromString(payload.html, 'text/html').body.textContent
     : '';
   return { handled: event.defaultPrevented, editable, contenteditable: Boolean(this.isContentEditable), plain };
 }`;
