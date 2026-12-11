@@ -2788,9 +2788,12 @@ const PASTE = `function (payload) {
   const paste = new ClipboardEvent('paste', { clipboardData: transfer, bubbles: true, cancelable: true, composed: true });
   this.dispatchEvent(paste);
 
+  // A read-only or disabled field takes no paste, as in Chrome, where Cmd+V and Input.insertText
+  // leave it as it was.
   const tag = this.tagName;
-  const editable = Boolean(this.isContentEditable) || tag === 'TEXTAREA' ||
+  const textField = tag === 'TEXTAREA' ||
     (tag === 'INPUT' && !['button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit'].includes(this.type));
+  const editable = Boolean(this.isContentEditable) || (textField && !this.readOnly && !this.disabled);
   const contenteditable = Boolean(this.isContentEditable);
   const plain = typeof payload.plain === 'string' ? payload.plain : typeof payload.text === 'string' ? payload.text : '';
   const text = typeof payload.text === 'string' ? payload.text : plain;
@@ -2807,31 +2810,37 @@ const PASTE = `function (payload) {
 
   // The whole text goes in at the caret at once, as a paste does, and the events below are the ones
   // a browser fires around that insert: no key is pressed and nothing is typed.
+  // Nodes go in at the caret of a contenteditable, replacing the selection, and the caret moves
+  // after them. Building nodes rather than parsing HTML keeps this working on a page that requires
+  // Trusted Types.
+  const place = (fragment) => {
+    const selection = doc.getSelection();
+    let range = selection && selection.rangeCount ? selection.getRangeAt(0) : null;
+    if (!range || !this.contains(range.commonAncestorContainer)) {
+      range = doc.createRange();
+      range.selectNodeContents(this);
+      range.collapse(false);
+    }
+    range.deleteContents();
+    const last = fragment.lastChild;
+    range.insertNode(fragment);
+    if (!last) return false;
+    range.setStartAfter(last);
+    range.collapse(true);
+    if (selection) {
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
+    return true;
+  };
   const insert = (value) => {
     if (contenteditable) {
-      const selection = doc.getSelection();
-      let range = selection && selection.rangeCount ? selection.getRangeAt(0) : null;
-      if (!range || !this.contains(range.commonAncestorContainer)) {
-        range = doc.createRange();
-        range.selectNodeContents(this);
-        range.collapse(false);
-      }
-      range.deleteContents();
       const fragment = doc.createDocumentFragment();
       String(value).split(/\\r?\\n/).forEach((line, index) => {
         if (index) fragment.append(doc.createElement('br'));
         if (line) fragment.append(doc.createTextNode(line));
       });
-      const last = fragment.lastChild;
-      range.insertNode(fragment);
-      if (!last) return false;
-      range.setStartAfter(last);
-      range.collapse(true);
-      if (selection) {
-        selection.removeAllRanges();
-        selection.addRange(range);
-      }
-      return true;
+      return place(fragment);
     }
     let field = String(value);
     try {
@@ -2858,6 +2867,15 @@ const PASTE = `function (payload) {
     } catch {}
   }
   if (!result.inserted && text !== '' && insert(text)) result.inserted = 'text';
+  // An image alone goes into a contenteditable as an <img> holding its data, as Chrome's own paste
+  // does for an image on the clipboard; a plain field has nowhere to put one.
+  if (!result.inserted && contenteditable && payload.file && /^image\\//.test(payload.file.type)) {
+    const image = doc.createElement('img');
+    image.src = 'data:' + payload.file.type + ';base64,' + payload.file.base64;
+    const fragment = doc.createDocumentFragment();
+    fragment.append(image);
+    if (place(fragment)) result.inserted = 'image';
+  }
   if (result.inserted) {
     this.dispatchEvent(new InputEvent('input', { inputType: 'insertFromPaste', dataTransfer: transfer, bubbles: true, composed: true }));
   }

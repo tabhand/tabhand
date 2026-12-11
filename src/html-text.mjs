@@ -12,6 +12,9 @@ const BLOCKS = new Set([
   'table', 'tbody', 'td', 'tfoot', 'th', 'thead', 'tr', 'ul',
 ]);
 
+/** Blocks an editor leaves empty to make a blank line between two others. */
+const BLANK_LINE_BLOCKS = new Set(['p']);
+
 /** Elements whose text isn't pasted at all, since a copy only carries what the page shows. */
 const UNPASTED = new Set(['head', 'noscript', 'script', 'style', 'template']);
 
@@ -29,7 +32,9 @@ function bodyOf(node) {
 
 /**
  * The text of an HTML string: a line per block, whitespace collapsed inside a line, and preformatted
- * text kept as it was written, as pasting the same HTML into a plain field gives.
+ * text kept as it was written, as pasting the same HTML into a plain field gives. A <br> and an
+ * empty paragraph each leave a blank line, as they do between two paragraphs; the blank lines at
+ * either end are dropped.
  */
 export function htmlText(html) {
   const lines = [];
@@ -37,6 +42,11 @@ export function htmlText(html) {
   const endLine = () => {
     line = line.trimEnd();
     if (line) lines.push(line);
+    line = '';
+  };
+  // A <br> ends the line even when it is empty, which is how a blank line is written inside a block.
+  const breakLine = () => {
+    lines.push(line.trimEnd());
     line = '';
   };
   const add = (value) => {
@@ -52,7 +62,7 @@ export function htmlText(html) {
   const walk = (node) => {
     if (node.nodeName === '#text') return add(node.value);
     if (UNPASTED.has(node.nodeName)) return;
-    if (node.nodeName === 'br') return endLine();
+    if (node.nodeName === 'br') return breakLine();
     if (node.nodeName === 'pre') {
       endLine();
       lines.push(...textIn(node).split('\n'));
@@ -60,11 +70,17 @@ export function htmlText(html) {
     }
     const block = BLOCKS.has(node.nodeName);
     if (block) endLine();
+    const before = lines.length;
     for (const child of node.childNodes ?? []) walk(child);
     if (block) endLine();
+    if (block && BLANK_LINE_BLOCKS.has(node.nodeName) && lines.length === before) lines.push('');
   };
   const body = bodyOf(parse(html));
   if (body) walk(body);
   endLine();
-  return lines.join('\n');
+  let start = 0;
+  let end = lines.length;
+  while (start < end && !lines[start]) start++;
+  while (end > start && !lines[end - 1]) end--;
+  return lines.slice(start, end).join('\n');
 }

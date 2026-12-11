@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { build } from 'esbuild';
+import { htmlText } from '../src/html-text.mjs';
 import { launchTestBrowser, sleep } from './harness.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -42,6 +43,7 @@ const page = `<!doctype html><title>Paste</title><body style="font: 16px sans-se
   <p><div id="editor" contenteditable="true" role="textbox" aria-label="Editor" style="min-height: 60px; border: 1px solid #999; padding: 8px"></div></p>
   <div id="plain" contenteditable="true" role="textbox" aria-label="Plain editor" style="min-height: 60px; border: 1px solid #999; padding: 8px"></div>
   <p><div id="drop" tabindex="0" role="button" aria-label="Drop zone" style="min-height: 60px; border: 1px dashed #999; padding: 8px">Drop zone</div></p>
+  <p><input id="locked" readonly value="kept" aria-label="Locked input"> <textarea id="frozen" readonly aria-label="Frozen notes">kept</textarea> <input id="off" disabled value="kept" aria-label="Disabled input"></p>
   <p id="received">Nothing pasted yet</p>
   <script>
     let seq = 0;
@@ -52,13 +54,26 @@ const page = `<!doctype html><title>Paste</title><body style="font: 16px sans-se
     document.getElementById('notes').addEventListener('input', fields);
     const editor = document.getElementById('editor');
     new MutationObserver(() => report('/editor', { html: editor.innerHTML, text: editor.textContent })).observe(editor, { childList: true, subtree: true, characterData: true });
+    // Locked fields: after a paste lands on one, what all of them hold and the insertion events seen.
+    const lockedEvents = [];
+    const reportLocked = () => report('/locked', {
+      locked: document.getElementById('locked').value,
+      frozen: document.getElementById('frozen').value,
+      off: document.getElementById('off').value,
+      events: lockedEvents.join(','),
+    });
+    for (const id of ['locked', 'frozen']) {
+      const element = document.getElementById(id);
+      for (const type of ['beforeinput', 'input']) element.addEventListener(type, () => lockedEvents.push(id + ':' + type));
+      element.addEventListener('paste', () => setTimeout(reportLocked, 100));
+    }
     // A plain editor that leaves the insert to Tabhand: it records the insertion events it sees, so
     // a paste can be told apart from typing.
     const plain = document.getElementById('plain');
     const plainEvents = [];
     const notePlain = (event) => {
       plainEvents.push(event.type + ':' + (event.inputType ?? ''));
-      report('/plain', { text: plain.textContent, events: plainEvents.join(',') });
+      report('/plain', { text: plain.textContent, html: plain.innerHTML, events: plainEvents.join(',') });
     };
     plain.addEventListener('beforeinput', notePlain);
     plain.addEventListener('input', notePlain);
@@ -177,7 +192,7 @@ const pages = {
 };
 
 /** What the pages last reported: each endpoint keeps the newest report, whichever request lands first. */
-const state = { fields: {}, editor: {}, plain: {}, pasted: {}, seq: { fields: 0, editor: 0, plain: 0, pasted: 0 } };
+const state = { fields: {}, editor: {}, plain: {}, locked: {}, pasted: {}, seq: { fields: 0, editor: 0, plain: 0, locked: 0, pasted: 0 } };
 /** What the real-library pages last reported about themselves. */
 const reports = {};
 const server = http.createServer((request, response) => {
@@ -265,6 +280,19 @@ try {
   const instructions = client.getInstructions() ?? '';
   check('browser_paste is in the tool list, and the instructions still fit', Boolean(pasteTool) && instructions.length < 2048, `${tools.length} tools, ${instructions.length} chars`);
 
+  // The text a browser pastes into a plain field from HTML: a line per block, and a blank line where
+  // the HTML leaves one (a <br> on its own, two in a row, or an empty paragraph).
+  for (const [html, expected] of [
+    ['<p>Hello</p><p>world</p>', 'Hello\nworld'],
+    ['<p>Hello</p><p><br></p><p>world</p>', 'Hello\n\nworld'],
+    ['<p>a<br><br>b</p>', 'a\n\nb'],
+    ['<p>one</p><p></p><p>two</p>', 'one\n\ntwo'],
+    ['<p>a<br></p>', 'a'],
+    ['<p></p><p>x</p><p><br></p>', 'x'],
+  ]) {
+    check(`HTML ${JSON.stringify(html)} pastes as ${JSON.stringify(expected)}`, htmlText(html) === expected, JSON.stringify(htmlText(html)));
+  }
+
   const opened = await call('browser_open_tab', { url: origin });
   const tabId = Number(/^Tab (\d+):/.exec(opened.text)?.[1]);
   const snapshot = await call('browser_snapshot', { tabId });
@@ -274,6 +302,9 @@ try {
   const editor = ref('textbox "Editor"');
   const plainEditor = ref('textbox "Plain editor"');
   const drop = ref('"Drop zone"');
+  const lockedInput = ref('textbox "Locked input"');
+  const frozen = ref('textbox "Frozen notes"');
+  const disabledInput = ref('textbox "Disabled input"');
   check('each paste target has a ref', Boolean(headline && notes && editor && plainEditor && drop), `${headline}, ${notes}, ${editor}, ${plainEditor}, ${drop}`);
 
   const unfocused = await call('browser_paste', { tabId, text: 'nowhere' });
@@ -322,7 +353,40 @@ try {
     plainText.text,
   );
 
+  // A locked field takes no paste, as in Chrome: the page gets the event, and nothing changes.
+  const offPaste = await call('browser_paste', { tabId, ref: disabledInput, text: 'into the disabled one' });
+  check('a disabled input takes no paste, and the agent is told', offPaste.isError, offPaste.text);
+  const lockedPaste = await call('browser_paste', { tabId, ref: lockedInput, text: 'into the readonly input' });
+  const frozenPaste = await call('browser_paste', { tabId, ref: frozen, text: 'into the readonly textarea' });
+  const lockedSeen = await until(() => state.locked, (value) => value?.frozen !== undefined, 20);
+  check(
+    'readonly and disabled fields keep their value, and see no insertion',
+    !lockedPaste.isError && !frozenPaste.isError && lockedSeen?.locked === 'kept' && lockedSeen.frozen === 'kept' && lockedSeen.off === 'kept' && lockedSeen.events === '',
+    JSON.stringify(lockedSeen ?? null),
+  );
+  check(
+    'and the result says nothing was inserted, and not what the field now reads',
+    [lockedPaste, frozenPaste].every((result) => /so nothing was inserted/.test(result.text) && !/The field now reads/.test(result.text)),
+    `${lockedPaste.text} | ${frozenPaste.text}`,
+  );
+
   const pictureBytes = fs.readFileSync(picture);
+  // An image alone into a contenteditable that doesn't handle it, as with ProseMirror: Chrome puts the
+  // picture in as an <img>, so Tabhand does, with the insertion events of a paste.
+  const imagePaste = await call('browser_paste', { tabId, ref: plainEditor, file: picture });
+  const imageSeen = await until(() => state.plain, (value) => value?.html?.includes('<img'));
+  const imageSource = `data:image/png;base64,${pictureBytes.toString('base64')}`;
+  check(
+    'an image alone lands as an <img> holding its data in a plain contenteditable',
+    !imagePaste.isError && imageSeen?.html?.includes(`<img src="${imageSource}">`) && imageSeen.html.includes('Pasted once'),
+    imageSeen?.html?.slice(0, 120) ?? '(nothing)',
+  );
+  check(
+    "and the page sees the browser's paste insertion, and the result says Tabhand inserted the image",
+    imageSeen?.events?.endsWith('beforeinput:insertFromPaste,input:insertFromPaste') && /Tabhand inserted the image/.test(imagePaste.text),
+    `${imageSeen?.events ?? '(no events)'} | ${imagePaste.text}`,
+  );
+
   const handled = await call('browser_paste', { tabId, ref: drop, text: 'hello', html: '<b>hello</b>', file: picture });
   const received = await until(() => state.pasted, (value) => value.file && value.file !== 'none' && value.text === 'hello');
   const types = String(received.types ?? '').split(',');

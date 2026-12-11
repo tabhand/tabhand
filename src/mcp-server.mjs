@@ -383,7 +383,9 @@ export async function runMcpServer({ label, theme } = {}) {
           ? "Tabhand inserted the HTML, since the page didn't handle the paste."
           : result.inserted === 'text'
             ? "Tabhand inserted the text, since the page didn't handle the paste."
-            : "The page didn't handle the paste, and the field can't take it, so nothing was inserted.";
+            : result.inserted === 'image'
+              ? "Tabhand inserted the image, since the page didn't handle the paste."
+              : "The page didn't handle the paste, and the field can't take it, so nothing was inserted.";
       const held = result.field === undefined ? '' : `\nThe field now reads "${result.field}".`;
       return text(`Pasted ${content}.\n${tabLine(result)}${navigatedNote(result)}\n${how}${held}`);
     },
