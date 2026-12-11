@@ -1,6 +1,6 @@
 # Chrome Web Store listing
 
-What goes into each field of the Chrome Web Store developer dashboard, kept here so updates stay consistent. The images in this folder are the listing's: `icon-128.png` (store icon), `screenshot-1..3.png` (1280×800), `promo-small.png` (small promo tile, 440×280), `marquee-promo.jpg` (marquee promo tile, 1400×560).
+What goes into each field of the Chrome Web Store developer dashboard, kept here so updates stay consistent. The images in this folder are the listing's: `icon-128.png` (store icon), `screenshot-1..5.png` (1280×800), `promo-small.png` (small promo tile, 440×280), `marquee-promo.jpg` (marquee promo tile, 1400×560).
 
 The package is `extension/`, zipped with the manifest's `key` removed (the store assigns its own ID): `npm run store-zip` writes `tabhand-extension-<version>.zip`.
 
@@ -8,22 +8,43 @@ The package is `extension/`, zipped with the manifest's `key` removed (the store
 
 **Category:** Developer Tools. **Language:** English.
 
+**Summary (manifest `description`, 128 chars — update in `extension/manifest.json` on the next release):**
+
+```
+Your AI agents browse in parallel and never steal your focus. MCP, in the browser you're signed into. Claude Code, Codex & more.
+```
+
 **Description:**
 
 ```
-Tabhand lets AI coding agents like Claude Code, Codex, Cursor and OpenCode use your Chrome, with the logins you already have.
+Let your AI agents browse in parallel without taking over your screen.
 
-I built it because I wanted my agents to get things done in the browser without taking over my screen. Each agent gets its own tabs in the background, grouped under its name and muted, so you can keep working while it does. An agent can only touch the tabs it opened, so your own tabs, and other agents' tabs, stay off limits.
+I built Tabhand because I wanted Claude Code, Codex, Cursor and other MCP agents to use the browser I'm already signed in to, without stealing my focus or mouse. Each agent works in its own background tabs while you keep working. You skip the blank automation windows and 2FA login loops.
 
-You can watch along if you like. Every agent has its own cursor that moves, clicks and types on the page, and its tabs show its icon. Click the Tabhand button in the toolbar to pause all agents at once.
+Privacy and control
+- Everything runs locally on your computer: no Tabhand servers, no analytics.
+- Free and open source (MIT): https://github.com/tabhand/tabhand
+- Agents can only touch the tabs they opened. Your own tabs stay off limits.
+- Click the Tabhand button in your toolbar to pause every agent at once.
+- Each agent gets a named, muted tab group and its own cursor, so you can watch along if you want.
 
-Tabhand works on macOS and Windows, in Google Chrome, Edge and Brave (and Dia on macOS). To set it up, run this in a terminal:
+Browsers and profiles
+Works on macOS and Windows in Chrome, Brave, Edge and Dia (Dia on macOS). Browser profiles stay separate, so agents in your Work profile never touch Personal.
+
+Works with 19 MCP agents
+Claude Code, Codex, Cursor, OpenCode, Gemini CLI, Qwen Code, VS Code (Copilot), Copilot CLI, Kiro, Amp, Factory Droid, Warp, Junie, Antigravity, Devin Desktop, Windsurf, Claude Desktop, Cline and Zed.
+
+Setup
+Run one command in a terminal, then ask your agent to open a page:
 npx tabhand setup
 
-That adds Tabhand to the agents on your computer and connects them to this extension. Everything runs locally: no servers, no analytics.
+What's new in 0.17.0
+- Paste text, HTML, images and files into pages without touching your clipboard.
+- Read and act inside cross-origin iframes, like Stripe card fields.
+- Ask for link URLs in snapshots.
+- Stale refs after a page re-render are found again by role and name.
 
-Website and docs: https://tabhand.dev
-Tabhand is open source (MIT): https://github.com/tabhand/tabhand
+Docs: https://tabhand.dev
 ```
 
 ## Privacy practices
