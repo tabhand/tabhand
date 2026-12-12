@@ -52,9 +52,9 @@ This installs Tabhand locally, adds it to your coding agents (19 supported, plus
 
 ## How it works
 
-```
-agent ──stdio──▶ tabhand mcp ──Unix socket / named pipe──▶ native host ──native messaging──▶ extension ──chrome.debugger──▶ agent's tabs
-```
+<p align="center">
+  <img src="https://raw.githubusercontent.com/tabhand/tabhand/main/docs/architecture.png" width="820" alt="Tabhand architecture: AI agent to tabhand mcp over stdio, Unix socket or named pipe to native host, native messaging to browser extension, chrome.debugger to isolated background agent tabs while your own tabs stay off limits">
+</p>
 
 - **Background by default.** Agent tabs open with `active: false`, and focus emulation keeps them rendering, so clicks, typing and screenshots work without bringing anything to the front.
 - **Tab isolation.** A session can reach only the tabs it opened, plus popups those pages open. Your tabs and other agents' tabs are invisible to it.
