@@ -32,7 +32,7 @@ WORKS WITH
 Chrome, Brave, Edge and Dia, on macOS and Windows (Dia on macOS). Separate browser profiles stay separate: agents in your Work profile never touch Personal.
 
 19 MCP AGENTS
-Claude Code, Codex, Cursor, OpenCode, Gemini CLI, Qwen Code, VS Code (Copilot), Copilot CLI, Kiro, Amp, Factory Droid, Warp, Junie, Antigravity, Devin Desktop, Windsurf, Claude Desktop, Cline, Zed.
+Works with Claude Code, Codex, Cursor, and any other coding agent that supports MCP. See the full list of supported agents at https://tabhand.dev.
 
 SET UP IN ONE COMMAND
 Run this in a terminal, then ask your agent to open a page:
