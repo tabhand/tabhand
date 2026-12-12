@@ -61,7 +61,7 @@ This installs Tabhand locally, adds it to your coding agents (19 supported, plus
 - **No network port, no telemetry.** The bridge listens on a Unix socket or named pipe only you can read, with a fresh token each run. It logs connections, never URLs, page content or typed text.
 - **Several profiles.** With Tabhand in Work and Personal profiles, agents see each one and can ask for it by name.
 
-Full setup, Windows notes, custom cursors and troubleshooting are in the [docs](https://tabhand.dev/docs).
+Read the [architecture deep dive](https://tabhand.dev/blog/how-tabhand-works), or see the [docs](https://tabhand.dev/docs) for full setup, Windows notes, custom cursors and troubleshooting.
 
 ## Supported browsers and agents
 

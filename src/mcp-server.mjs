@@ -16,7 +16,7 @@ import { compareVersions } from '../extension/versions.js';
 import { narrowSnapshot } from '../extension/snapshot.js';
 
 const tabLine = ({ tabId, title, url, profile, printed, left }) =>
-  `Tab ${tabId}: ${title || '(untitled)'} — ${url || '(nothing loaded yet)'}${left ? ' (left by an earlier session of this agent; you can use or close it)' : ''}${profile ? ` (in ${profile})` : ''}${printed ? `\nThe page asked to print, so Tabhand saved it as a PDF: ${printed}` : ''}`;
+  `Tab ${tabId}: ${title || '(untitled)'} — ${url || '(nothing loaded yet)'}${left ? ' (left open by an earlier Tabhand session; you can use or close it)' : ''}${profile ? ` (in ${profile})` : ''}${printed ? `\nThe page asked to print, so Tabhand saved it as a PDF: ${printed}` : ''}`;
 const STATES = {
   on: 'on',
   paused: 'paused by the user',
@@ -451,7 +451,7 @@ export async function runMcpServer({ label, theme } = {}) {
 
   tool(
     'browser_list_tabs',
-    "List the tabs this session has open, including any an earlier session of this agent left in the same folder: those are marked, and you can use or close them. Other agents' tabs and the user's own tabs are never shown.",
+    "List the tabs this session has open, including tabs an earlier Tabhand session opened and left behind (for example a sign-in page or a half-written post): those are marked, and you can use or close them. Tabs of sessions still at work and the user's own tabs and tab groups are never shown.",
     {},
     async () => {
       const { tabs, notes = [] } = await call('list_tabs', {});

@@ -445,16 +445,15 @@ export async function runHost() {
   }
 
   /**
-   * Whether a tab that belongs to another session may be taken over by this one. Only from an agent
-   * that has gone away (never one still connected), and only by the same agent label in the same
-   * folder: a restarted app whose process changed, so the reclaim key above missed. The extension
-   * says who owns the tab and its label and folder.
+   * Whether a tab that belongs to another session may be taken over by this one. Only from a session
+   * whose agent has gone away (never one still connected), and only by a connected session. Any
+   * agent may take over a tab Tabhand opened for a session that ended: the extension only names
+   * tabs of its own sessions as that session's, so a user's tab or tab group never qualifies.
    */
   function canAdopt(entry, refusal) {
     if (entry.adopted || refusal.kind !== 'session' || !Number.isInteger(refusal.tabId)) return false;
     if (!refusal.sessionId || sessions.has(refusal.sessionId)) return false;
-    const caller = sessions.get(entry.sessionId);
-    return Boolean(caller?.cwd) && caller.label === refusal.label && caller.cwd === refusal.cwd;
+    return sessions.has(entry.sessionId);
   }
 
   /** Moves a tab the extension refused into this session, then lets the caller retry its command. */
@@ -463,7 +462,7 @@ export async function runHost() {
     const answer = await ask(target, entry.sessionId, 'adopt_tab', { tabId: refusal.tabId }, 10_000);
     if (!answer.ok) return false;
     homes.set(refusal.tabId, { target, sessionId: entry.sessionId });
-    log('a restarted agent took back a tab from its earlier session');
+    log('a session took over a tab an earlier session left');
     return true;
   }
   /** @type {Map<number, {socket: net.Socket, id: unknown, cmd: string, timer: NodeJS.Timeout, frontBefore?: Promise<number | null>}>} */
@@ -854,7 +853,6 @@ export async function runHost() {
 
     // A session can have tabs in several profiles: list them all.
     async list_tabs(sessionId) {
-      const caller = sessions.get(sessionId);
       const found = await survey(sessionId);
       const several = found.length > 1;
       const tabs = [];
@@ -865,12 +863,15 @@ export async function runHost() {
             if (Number.isInteger(tab?.tabId)) homes.set(tab.tabId, { target: p.target, sessionId });
             tabs.push(several ? { ...tab, profile: profileLabel(p.profile) } : tab);
           }
-          // Tabs an earlier session of the same agent left in this folder: the extension found them
-          // by its own record of that session; only sessions whose agent is gone are offered.
+          // Tabs an earlier session left open: the extension found them by its own record of that
+          // session; only sessions whose agent is gone are offered, whichever agent or folder they
+          // were. Until a session takes one over, it stays with the session that left it, so a tab
+          // another connected session has taken since is never routed on this session's behalf.
           for (const tab of p.answer.result?.left ?? []) {
             if (!Number.isInteger(tab?.tabId) || !tab.sessionId || sessions.has(tab.sessionId)) continue;
-            if (!caller?.cwd || tab.label !== caller.label || tab.cwd !== caller.cwd) continue;
-            homes.set(tab.tabId, { target: p.target, sessionId });
+            const known = homes.get(tab.tabId);
+            if (known && sessions.has(known.sessionId)) continue;
+            homes.set(tab.tabId, { target: p.target, sessionId: tab.sessionId });
             tabs.push({ tabId: tab.tabId, title: tab.title, url: tab.url, left: true, ...(several ? { profile: profileLabel(p.profile) } : {}) });
           }
           continue;

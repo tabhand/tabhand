@@ -1562,6 +1562,22 @@ async function focusedTarget(tabId) {
   }
 }
 
+/** Selects everything a field or editor holds, so what is typed next replaces it. */
+async function selectContents(tabId, target) {
+  const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: target.nodeId }, { session: target.session });
+  await send(tabId, 'Runtime.callFunctionOn', {
+    objectId: object.objectId,
+    functionDeclaration: `function () {
+      if (typeof this.select === 'function') { this.select(); return; }
+      const range = document.createRange();
+      range.selectNodeContents(this);
+      const selection = getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }`,
+  }, { session: target.session });
+}
+
 /** The dropdown an option belongs to, which is where the cursor goes to choose it. */
 async function dropdownOf(tabId, target) {
   try {
@@ -1690,7 +1706,7 @@ function sessionFor(sessionId, label, theme, look, cwd) {
 /** An error that says who owns the tab, so the bridge can let a restarted agent take it back. */
 function refused(tabId, kind, text, owner) {
   return Object.assign(new Error(text), {
-    refusal: { tabId, kind, ...(owner ? { sessionId: owner[0], label: owner[1].label, cwd: owner[1].cwd } : {}) },
+    refusal: { tabId, kind, ...(owner ? { sessionId: owner[0] } : {}) },
   });
 }
 
@@ -2712,6 +2728,8 @@ const PUNCTUATION = {
   '`': { code: 'Backquote', keyCode: 192 },
 };
 const MODIFIERS = { Alt: 1, Control: 2, Ctrl: 2, Meta: 4, Cmd: 4, Command: 4, Shift: 8 };
+/** The modifier bits Select All is pressed with: Control, or Meta (Command), and no Alt or Shift. */
+const SELECT_ALL_MODIFIERS = [MODIFIERS.Control, MODIFIERS.Meta];
 /** Keys that only exist as clipboard shortcuts in the browser, which Tabhand can't press. */
 const CLIPBOARD_KEYS = {
   Paste: "Paste isn't a key Tabhand can press. Use browser_paste.",
@@ -2750,7 +2768,11 @@ async function pressKey(tabId, combo) {
   } else {
     throw new Error(`Unknown key "${name}".`);
   }
-  await send(tabId, 'Input.dispatchKeyEvent', { type: event.text ? 'keyDown' : 'rawKeyDown', modifiers: held, ...event });
+  // Chrome runs the editing a shortcut stands for in the browser, not in the page, so a key event
+  // sent over the debugger selects nothing unless it names the command. The page's own keydown
+  // handler still goes first, and one that cancels the key keeps the command from running.
+  const commands = SELECT_ALL_MODIFIERS.includes(modifiers) && name.toLowerCase() === 'a' ? ['selectAll'] : undefined;
+  await send(tabId, 'Input.dispatchKeyEvent', { type: event.text ? 'keyDown' : 'rawKeyDown', modifiers: held, ...event, commands });
   await send(tabId, 'Input.dispatchKeyEvent', { type: 'keyUp', modifiers, ...event, text: undefined });
 }
 
@@ -3109,7 +3131,7 @@ const handlers = {
     return { ...(await describe(tab.id)), ...(loading ? { loading, requested: target } : {}) };
   },
 
-  // A tab an earlier session of the same agent left: the bridge checked the label and folder.
+  // A tab an earlier session left: the bridge checked that its agent is gone and this session's is here.
   async adopt_tab(sessionId, label, { tabId }, theme, look, cwd) {
     const owner = sessionEntryOfTab(tabId);
     if (!owner || owner[0] === sessionId) throw new Error(`Tab ${tabId} isn't another session's, so it can't be taken over.`);
@@ -3333,24 +3355,15 @@ const handlers = {
       if (!(await hasFocus(tabId, target))) {
         throw new Error("That element didn't take the cursor, so nothing was typed. Pick a text field from a new browser_snapshot.");
       }
-      if (clear) {
-        const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: target.nodeId }, { session: target.session });
-        await send(tabId, 'Runtime.callFunctionOn', {
-          objectId: object.objectId,
-          functionDeclaration: `function () {
-            if (typeof this.select === 'function') { this.select(); return; }
-            const range = document.createRange();
-            range.selectNodeContents(this);
-            const selection = getSelection();
-            selection.removeAllRanges();
-            selection.addRange(range);
-          }`,
-        }, { session: target.session });
-        if (!text) await pressKey(tabId, 'Backspace');
-      }
     }
     // Without a ref the text goes wherever the focus is, which may be inside a frame.
     const focused = target ? null : await focusedTarget(tabId);
+    if (clear) {
+      const field = target ?? focused;
+      if (!field) throw new Error("Nothing has the focus in that tab, so there's no field to clear. Pass the ref of a field from browser_snapshot, or click it first.");
+      await selectContents(tabId, field);
+      if (!text) await pressKey(tabId, 'Backspace');
+    }
     const typingIn = target?.session ?? focused?.session ?? null;
     if (text) await insertText(tabId, String(text), typingIn);
     if (submit) await pressKey(tabId, 'Enter');
@@ -3579,7 +3592,7 @@ const handlers = {
     }
   },
 
-  async list_tabs(sessionId, label, _params, _theme, _look, cwd) {
+  async list_tabs(sessionId) {
     const session = sessions[sessionId];
     const tabs = [];
     for (const tabId of session?.tabIds ?? []) {
@@ -3587,17 +3600,17 @@ const handlers = {
         tabs.push(await describe(tabId));
       } catch {}
     }
-    // Tabs another session of this agent left in the same folder. Whether its agent is still
-    // connected is only known to the bridge, which decides if they can be taken over.
+    // Tabs other sessions of Tabhand opened, each with its session. Whether that session's agent is
+    // still connected is only known to the bridge, which offers the ones whose agent is gone and
+    // decides if they can be taken over. Only tabs in a session's record are named: the user's own
+    // tabs and tab groups are in no session, so they never appear.
     const left = [];
-    if (cwd) {
-      for (const [id, other] of Object.entries(sessions)) {
-        if (id === sessionId || other.label !== label || other.cwd !== cwd) continue;
-        for (const tabId of other.tabIds) {
-          try {
-            left.push({ ...(await describe(tabId)), sessionId: id, label: other.label, cwd: other.cwd });
-          } catch {}
-        }
+    for (const [id, other] of Object.entries(sessions)) {
+      if (id === sessionId) continue;
+      for (const tabId of other.tabIds) {
+        try {
+          left.push({ ...(await describe(tabId)), sessionId: id });
+        } catch {}
       }
     }
     return { tabs, left };

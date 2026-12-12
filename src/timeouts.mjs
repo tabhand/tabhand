@@ -11,7 +11,7 @@ export const REQUEST_TIMEOUT_MS = 120_000;
 export const AGENT_GRACE_MS = 10_000;
 /**
  * How long a session whose agent went away keeps its tabs, so the agent can come back for them:
- * the same Claude Code conversation in a new process, or the same agent in the same folder.
- * Its tabs stay in Chrome either way; this is how long they stay the agent's to take back.
+ * the same Claude Code conversation in a new process, or any later session, which sees them
+ * marked as left open. Its tabs stay in Chrome either way; this is how long they stay available.
  */
 export const RECONNECT_GRACE_MS = Number(process.env.TABHAND_RECONNECT_GRACE_MS) || 48 * 60 * 60_000;

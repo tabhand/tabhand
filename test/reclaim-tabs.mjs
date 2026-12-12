@@ -2,10 +2,11 @@
 // Tabhand's MCP server mid-task, and the app process changed, so the session key (conversation id,
 // or app process + folder + name) missed and the tabs were left in Chrome with no owner.
 //
-// Now a session keeps its tabs for 48 hours, and a restarted agent takes back the tabs its own
-// earlier session left in the same folder: same agent label, same folder, and that session's agent
-// gone. Never a tab of a session whose agent is still connected, another label, another folder, or
-// the user's own tabs. Refusals say why.
+// Now a session keeps its tabs for 48 hours, and any new session sees and takes over the tabs an
+// earlier Tabhand session left open (TAB-95): whatever agent or folder it was, as long as that
+// session's agent is gone. The first session to act on one takes it, into its own tab group, and no
+// other session can see or use it after. Never a tab of a session whose agent is still connected,
+// or the user's own tabs and tab groups. Refusals say why.
 //
 // Part 1 runs a real native host against a fake extension (no Chrome) to show a Claude conversation
 // keeps its tabs past the old 10-minute limit. Part 2 uses a throwaway Chrome for Testing to prove
@@ -161,7 +162,7 @@ try {
     }
     throw new Error('No extension service worker');
   }
-  const leftover = '(left by an earlier session of this agent; you can use or close it)';
+  const leftover = '(left open by an earlier Tabhand session; you can use or close it)';
   folderA = fs.mkdtempSync(path.join(os.tmpdir(), 'tabhand-folder-a-'));
   folderB = fs.mkdtempSync(path.join(os.tmpdir(), 'tabhand-folder-b-'));
   folderC = fs.mkdtempSync(path.join(os.tmpdir(), 'tabhand-folder-c-'));
@@ -191,48 +192,92 @@ try {
   await a2.client.close();
   await sleep(400);
 
-  // Another label, even in the same folder, and the same label in another folder: no access.
-  const wrongLabel = await agent({ label: 'Claude', cwd: folderA, app: true });
-  list = await wrongLabel.call('browser_list_tabs');
-  check('another label in the same folder is not offered the tab', !list.text.includes(`Tab ${secondLeft}:`), list.text);
-  let refused = await wrongLabel.call('browser_snapshot', { tabId: secondLeft });
-  check("another label hears whose tab it is", refused.error && refused.text === "That tab belongs to another agent's session.", refused.text);
-  await wrongLabel.client.close();
+  // A different agent in a different folder sees the tab the ended session left, and two sessions
+  // that both see it can't both take it: the first to act on it does, and it is gone for the other.
+  let refused;
+  const claude = await agent({ label: 'Claude', cwd: folderB, app: true });
+  const codex = await agent({ label: 'Codex', cwd: folderC, app: true });
+  list = await claude.call('browser_list_tabs');
+  check('another agent in another folder is offered the ended session\'s tab, marked', list.text.includes(`Tab ${secondLeft}:`) && list.text.includes(leftover), list.text);
+  list = await codex.call('browser_list_tabs');
+  check('and so is a third agent, before anyone has taken it', list.text.includes(`Tab ${secondLeft}:`) && list.text.includes(leftover), list.text);
+  const secondGroupBefore = await inExtension(`chrome.tabs.get(${secondLeft}).then((tab) => tab.groupId)`);
+  const taken = await claude.call('browser_snapshot', { tabId: secondLeft });
+  check('the first one to act on it can read it', !taken.error && /Page two/.test(taken.text), taken.text);
+  const takenGroup = await inExtension(`chrome.tabs.get(${secondLeft}).then((tab) => tab.groupId)`);
+  const takenTitle = await inExtension(`chrome.tabGroups.get(${takenGroup}).then((group) => group.title)`);
+  check("and the tab moves into that agent's own group", takenGroup !== secondGroupBefore && takenTitle === 'Claude', `group ${secondGroupBefore} -> ${takenGroup} "${takenTitle}"`);
+  list = await claude.call('browser_list_tabs');
+  check('it is now simply that session\'s own', list.text.includes(`Tab ${secondLeft}:`) && !list.text.includes(leftover), list.text);
+  list = await codex.call('browser_list_tabs');
+  check('the other session no longer sees it', !list.text.includes(`Tab ${secondLeft}:`), list.text);
+  for (const [what, call] of [
+    ['read', () => codex.call('browser_snapshot', { tabId: secondLeft })],
+    ['navigate', () => codex.call('browser_navigate', { tabId: secondLeft, url: `${base}/stolen` })],
+    ['close', () => codex.call('browser_close_tab', { tabId: secondLeft })],
+  ]) {
+    refused = await call();
+    check(`and cannot ${what} it: it belongs to another agent's session`, refused.error && refused.text === "That tab belongs to another agent's session.", refused.text);
+  }
+  check('so the tab is still there, on the page it was on', (await inExtension(`chrome.tabs.get(${secondLeft}).then((tab) => tab.url)`)) === `${base}/two`);
+  await codex.client.close();
 
-  const wrongFolder = await agent({ label: 'OpenCode', cwd: folderB, app: true });
-  list = await wrongFolder.call('browser_list_tabs');
-  check('the same label in another folder is not offered the tab', !list.text.includes(`Tab ${secondLeft}:`), list.text);
-  refused = await wrongFolder.call('browser_snapshot', { tabId: secondLeft });
-  check('and hears whose tab it is', refused.error && refused.text === "That tab belongs to another agent's session.", refused.text);
-  await wrongFolder.client.close();
+  // When that session ends too, its tab is offered again, to an agent with another name and folder.
+  await claude.client.close();
+  await sleep(400);
+  const drifter = await agent({ label: 'Cursor', cwd: folderA, app: true });
+  list = await drifter.call('browser_list_tabs');
+  check('a tab passed on once is offered again when its new session ends', list.text.includes(`Tab ${secondLeft}:`) && list.text.includes(leftover), list.text);
+  const moved = await drifter.call('browser_navigate', { tabId: secondLeft, url: `${base}/three` });
+  check('and can be navigated by the next agent', !moved.error && /Page three/.test(moved.text), moved.text);
+  check('and closed', !(await drifter.call('browser_close_tab', { tabId: secondLeft })).error);
+  await drifter.client.close();
 
-  const a3 = await agent({ label: 'OpenCode', cwd: folderA, app: true });
-  list = await a3.call('browser_list_tabs');
-  check('the same agent and folder still gets it back', list.text.includes(`Tab ${secondLeft}:`) && list.text.includes(leftover), list.text);
-  check('and can close it', !(await a3.call('browser_close_tab', { tabId: secondLeft })).error);
-  await a3.client.close();
-
-  // A tab of a session whose agent is still connected is never taken over.
+  // A tab of a session whose agent is still connected is never taken over, by the same agent in the
+  // same folder or by a different one.
   const live = await agent({ label: 'OpenCode', cwd: folderC, app: true });
   const liveOpen = await live.call('browser_open_tab', { url: `${base}/live` });
   const liveTab = tabIdOf(liveOpen.text);
-  const intruder = await agent({ label: 'OpenCode', cwd: folderC, app: true });
-  list = await intruder.call('browser_list_tabs');
-  check("a connected agent's tab is not offered", !list.text.includes(`Tab ${liveTab}:`), list.text);
-  refused = await intruder.call('browser_snapshot', { tabId: liveTab });
-  check("and says it belongs to another agent's session", refused.error && refused.text === "That tab belongs to another agent's session.", refused.text);
-  await intruder.client.close();
+  const liveGroup = await inExtension(`chrome.tabs.get(${liveTab}).then((tab) => tab.groupId)`);
+  for (const [who, label, cwd] of [['the same agent in the same folder', 'OpenCode', folderC], ['another agent in another folder', 'Claude', folderB]]) {
+    const intruder = await agent({ label, cwd, app: true });
+    list = await intruder.call('browser_list_tabs');
+    check(`a connected agent's tab is not offered to ${who}`, !list.text.includes(`Tab ${liveTab}:`), list.text);
+    for (const [what, call] of [
+      ['read', () => intruder.call('browser_snapshot', { tabId: liveTab })],
+      ['navigate', () => intruder.call('browser_navigate', { tabId: liveTab, url: `${base}/stolen` })],
+      ['close', () => intruder.call('browser_close_tab', { tabId: liveTab })],
+    ]) {
+      refused = await call();
+      check(`and ${who} cannot ${what} it`, refused.error && refused.text === "That tab belongs to another agent's session.", refused.text);
+    }
+    await intruder.client.close();
+  }
+  check('so the connected agent keeps the tab, in its group, on its page', (await inExtension(`chrome.tabs.get(${liveTab}).then((tab) => tab.groupId + ' ' + tab.url)`)) === `${liveGroup} ${base}/live`);
+  list = await live.call('browser_snapshot', { tabId: liveTab });
+  check('and still reads it', !list.error && /Page live/.test(list.text), list.text);
   await live.client.close();
 
-  // The user's own tab is never a candidate.
+  // The user's own tabs, in a group of their own or not, are never candidates.
   const { targetId } = await devtools.send('Target.createTarget', { url: `${base}/yours`, background: true });
+  const { targetId: groupedTargetId } = await devtools.send('Target.createTarget', { url: `${base}/yours-grouped`, background: true });
   await sleep(500);
-  const yours = await inExtension(`chrome.debugger.getTargets().then((targets) => targets.find((target) => target.id === ${JSON.stringify(targetId)})?.tabId)`);
+  const tabOfTarget = (id) => inExtension(`chrome.debugger.getTargets().then((targets) => targets.find((target) => target.id === ${JSON.stringify(id)})?.tabId)`);
+  const yours = await tabOfTarget(targetId);
+  const yoursGrouped = await tabOfTarget(groupedTargetId);
+  const yourGroup = await inExtension(`chrome.tabs.group({ tabIds: [${yoursGrouped}] }).then(async (groupId) => { await chrome.tabGroups.update(groupId, { title: 'Mine' }); return groupId; })`);
   const someone = await agent({ label: 'OpenCode', cwd: folderA, app: true });
+  list = await someone.call('browser_list_tabs');
+  check("the user's tabs, grouped or not, are not listed", !list.text.includes(`Tab ${yours}:`) && !list.text.includes(`Tab ${yoursGrouped}:`), list.text);
   refused = await someone.call('browser_snapshot', { tabId: yours });
   check("a user's tab says it is the user's", refused.error && refused.text === "That tab is the user's, not one of this session's.", refused.text);
+  refused = await someone.call('browser_snapshot', { tabId: yoursGrouped });
+  check("so does a tab in the user's own tab group", refused.error && refused.text === "That tab is the user's, not one of this session's.", refused.text);
   check("and cannot be closed", (await someone.call('browser_close_tab', { tabId: yours })).error);
+  check("not even in the user's group", (await someone.call('browser_close_tab', { tabId: yoursGrouped })).error);
+  check("and the user's group and tab are untouched", (await inExtension(`chrome.tabs.get(${yoursGrouped}).then((tab) => tab.groupId + ' ' + tab.url)`)) === `${yourGroup} ${base}/yours-grouped` && (await inExtension(`chrome.tabGroups.get(${yourGroup}).then((group) => group.title)`)) === 'Mine');
   await devtools.send('Target.closeTarget', { targetId });
+  await devtools.send('Target.closeTarget', { targetId: groupedTargetId });
 
   // A tab that is gone says so.
   const goneOpen = await someone.call('browser_open_tab', { url: `${base}/gone` });
@@ -247,7 +292,10 @@ try {
 } finally {
   devtools?.close();
   server?.close();
+  // The host writes to its data folder until it has exited, so the folder goes only after that.
+  const hostExited = new Promise((resolve) => (host.exitCode === null && host.signalCode === null ? host.once('exit', resolve) : resolve()));
   host.kill();
+  await hostExited;
   fs.rmSync(dataDir, { recursive: true, force: true });
   if (browser) await browser.close();
   for (const dir of [folderA, folderB, folderC]) if (dir) fs.rmSync(dir, { recursive: true, force: true });
