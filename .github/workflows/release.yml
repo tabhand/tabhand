@@ -63,13 +63,17 @@ jobs:
         run: npm publish --provenance --access public
 
       - name: Publish to Chrome Web Store
-        if: ${{ secrets.CWS_REFRESH_TOKEN != '' }}
         env:
           CWS_EXTENSION_ID: ${{ secrets.CWS_EXTENSION_ID }}
           CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
           CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
           CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
-        run: node scripts/store-publish.mjs
+        run: |
+          if [ -z "$CWS_REFRESH_TOKEN" ]; then
+            echo "CWS_REFRESH_TOKEN not set; skipping Chrome Web Store upload"
+          else
+            node scripts/store-publish.mjs
+          fi
 
       - name: Create GitHub Release
         env:
