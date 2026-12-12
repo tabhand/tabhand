@@ -17,32 +17,32 @@ Your AI agents browse in parallel and never steal your focus. MCP, in the browse
 **Description:**
 
 ```
-Let your AI agents browse in parallel without taking over your screen.
+Let AI agents use your browser without taking over your screen.
 
-I built Tabhand because I wanted Claude Code, Codex, Cursor and other MCP agents to use the browser I'm already signed in to, without stealing my focus or mouse. Each agent works in its own background tabs while you keep working. You skip the blank automation windows and 2FA login loops.
+Tabhand gives Claude Code, Codex, Cursor and 16 more MCP agents their own background tabs, in the browser you're already signed into. They never steal your focus or your mouse. You keep working while they browse in parallel. No blank automation windows, no re-login walls, no 2FA loops.
 
-Privacy and control
-- Everything runs locally on your computer: no Tabhand servers, no analytics.
-- Free and open source (MIT): https://github.com/tabhand/tabhand
-- Agents can only touch the tabs they opened. Your own tabs stay off limits.
-- Click the Tabhand button in your toolbar to pause every agent at once.
-- Each agent gets a named, muted tab group and its own cursor, so you can watch along if you want.
+TRUST, UPFRONT
+• 100% local: no Tabhand servers, no analytics
+• Open source (MIT): github.com/tabhand/tabhand
+• Agents only touch the tabs they opened. Yours stay yours
+• One click pauses every agent
+• Each agent gets a named, muted tab group and its own cursor, so you can watch along
 
-Browsers and profiles
-Works on macOS and Windows in Chrome, Brave, Edge and Dia (Dia on macOS). Browser profiles stay separate, so agents in your Work profile never touch Personal.
+WORKS WITH
+Chrome, Brave, Edge and Dia, on macOS and Windows (Dia on macOS). Separate browser profiles stay separate: agents in your Work profile never touch Personal.
 
-Works with 19 MCP agents
-Claude Code, Codex, Cursor, OpenCode, Gemini CLI, Qwen Code, VS Code (Copilot), Copilot CLI, Kiro, Amp, Factory Droid, Warp, Junie, Antigravity, Devin Desktop, Windsurf, Claude Desktop, Cline and Zed.
+19 MCP AGENTS
+Claude Code, Codex, Cursor, OpenCode, Gemini CLI, Qwen Code, VS Code (Copilot), Copilot CLI, Kiro, Amp, Factory Droid, Warp, Junie, Antigravity, Devin Desktop, Windsurf, Claude Desktop, Cline, Zed.
 
-Setup
-Run one command in a terminal, then ask your agent to open a page:
+SET UP IN ONE COMMAND
+Run this in a terminal, then ask your agent to open a page:
 npx tabhand setup
 
-What's new in 0.17.0
-- Paste text, HTML, images and files into pages without touching your clipboard.
-- Read and act inside cross-origin iframes, like Stripe card fields.
-- Ask for link URLs in snapshots.
-- Stale refs after a page re-render are found again by role and name.
+WHAT'S NEW IN 0.17.0
+• Paste into pages: text, HTML, images and files, without touching your clipboard
+• Works inside cross-origin iframes, like Stripe card fields
+• Snapshots can include link URLs
+• Stale refs after a re-render are found again by role and name
 
 Docs: https://tabhand.dev
 ```
