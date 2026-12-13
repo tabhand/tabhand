@@ -103,6 +103,17 @@ function oldExtension() {
 
 const browser = await launchTestBrowser({ args: ['--remote-debugging-port=0'] });
 let old = null;
+
+/** Stops the stand-in host and waits for it to exit before its folder goes, since it writes there until it does. */
+async function stopOld() {
+  if (!old) return;
+  const { host, dataDir } = old;
+  old = null;
+  const exited = host.exitCode === null && host.signalCode === null ? new Promise((resolve) => host.once('exit', resolve)) : Promise.resolve();
+  host.kill();
+  await exited;
+  fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+}
 let client = null;
 let oldClient = null;
 try {
@@ -207,16 +218,13 @@ try {
   check('and nothing of the sort when links are not asked for', !notAsked.text.includes('Showing link addresses'), notAsked.text);
   await oldClient.client.close();
   oldClient = null;
-  old.host.kill();
-  fs.rmSync(old.dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-  old = null;
+  await stopOld();
 } catch (error) {
   check('test run', false, error.stack);
 } finally {
   await oldClient?.client.close().catch(() => {});
   await client?.close().catch(() => {});
-  old?.host.kill();
-  if (old) fs.rmSync(old.dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  await stopOld();
   topServer.closeAllConnections?.();
   topServer.close();
   frameServer.closeAllConnections?.();
