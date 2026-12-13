@@ -8,6 +8,7 @@
 import { badgeImage, tabhandBadge } from './badge.js';
 import { tabhandCursor } from './cursor.js';
 import { cleanName, isFrameRole, renderSnapshot } from './snapshot.js';
+import { errorFromChrome, explainRefusal, restrictedPage, restrictedPageMessage } from './restricted-pages.js';
 import { cleanLook, themeFor } from './themes.js';
 import { helperOutdated, oldHelperNote } from './versions.js';
 import * as windows from './windows.js';
@@ -274,8 +275,34 @@ async function onHostMessage(message) {
     if (pdf) await Promise.race([pdf, sleep(PRINT_WAIT_MS)]);
     port?.postMessage({ type: 'response', id: message.id, ok: true, result: noteOldHelper(message.sessionId, message.cmd, result) });
   } catch (error) {
-    port?.postMessage({ type: 'response', id: message.id, ok: false, error: String(error?.message ?? error), refusal: error?.refusal });
+    const said = (await explainFailure(error, message)) ?? String(error?.message ?? error);
+    port?.postMessage({ type: 'response', id: message.id, ok: false, error: said, refusal: error?.refusal });
   }
+}
+
+/**
+ * What an agent should read instead of the error Chrome gave for a page it keeps extensions off,
+ * or null to keep the error. The tab's address is read now, as the step has left it. Chrome drops
+ * the debugger as a tab commits to one of these pages, a moment before its address shows, so a tab
+ * still loading is looked at again for a short while.
+ */
+async function explainFailure(error, message) {
+  if (error?.refusal || error instanceof RestrictedPage) return null;
+  const text = String(error?.message ?? error);
+  if (!errorFromChrome(text)) return null;
+  // Only a tab of the agent's own is looked at: a tab the step names that isn't, or none, gets the error as it was.
+  const tabId = Number.isInteger(error?.tabId) ? error.tabId : message.params?.tabId;
+  const ours = sessions[message.sessionId]?.tabIds.includes(tabId);
+  const deadline = Date.now() + 1_500;
+  let address;
+  for (;;) {
+    const tab = ours ? await chrome.tabs.get(tabId).catch(() => null) : null;
+    const addresses = tab ? await addressesOf(tab) : [];
+    address = addresses.find((each) => restrictedAddress(each)) ?? addresses[0];
+    if (restrictedAddress(address) || tab?.status !== 'loading' || Date.now() > deadline) break;
+    await sleep(100);
+  }
+  return explainRefusal(text, address, WHERE);
 }
 
 // ---------------------------------------------------------------- pause switch
@@ -620,12 +647,23 @@ function onDebuggerDetach(source, reason) {
     cancels.set(tabId, [...(cancels.get(tabId) ?? []), Date.now()]);
     void removeCursorWithoutDebugger(tabId);
   } else if (reason === 'target_closed' && sessionOfTab(tabId) && !tooManyReattaches(tabId)) {
-    // The tab is still the agent's, so another extension's frame most likely turned up (see
-    // pastForeignFrames). Get straight back on, so a page load or step in progress can finish.
+    // Noted at once, as a step waiting on the drop (see send) attaches as soon as it hears of it.
     quietTabs.add(tabId);
     reattaches.get(tabId).push(Date.now());
-    attach(tabId).catch(() => {});
+    void reattachAfterDrop(tabId);
   }
+}
+
+/**
+ * The tab is still the agent's, so another extension's frame most likely turned up (see
+ * pastForeignFrames). Get straight back on, so a page load or step in progress can finish. Not on a
+ * page Chrome keeps every extension off: Chrome drops the debugger the moment a tab lands there,
+ * and every attach after that fails, which only hides why (see restricted-pages.js).
+ */
+async function reattachAfterDrop(tabId) {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab || (await restrictedPageOf(tab))) return;
+  attach(tabId).catch(() => {});
 }
 
 // ---------------------------------------------------------------- dialogs
@@ -921,6 +959,10 @@ async function send(tabId, method, params = {}, { patient = false, session = nul
     const drop = await dropAfter(tabId, dropsBefore);
     if (drop?.reason === 'canceled_by_user') throw new Canceled();
     if (drop?.reason !== 'target_closed' || !sessionOfTab(tabId) || tooManyReattaches(tabId)) throw error;
+    // Chrome also drops the debugger when the step takes the tab to a page it keeps extensions off.
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    const restricted = tab && (await restrictedPageOf(tab));
+    if (restricted) throw new RestrictedPage(restricted);
     await attach(tabId);
     if (!unsent && !repeatable(method, params)) throw new Interrupted();
     return sendNow(tabId, method, params, WATCHDOG_MS, session);
@@ -1028,6 +1070,43 @@ class Canceled extends Error {
       "Chrome's debugging bar was closed, so Tabhand let go of this tab. If the user closed it, ask them before you carry on; otherwise just try again.",
     );
   }
+}
+
+/** The tab is on a page Chrome keeps every extension off; the message says so and what to do. */
+class RestrictedPage extends Error {
+  constructor(page) {
+    super(restrictedPageMessage(page));
+  }
+}
+
+/** Where this runs, for what counts as a page the browser keeps extensions off (see restricted-pages.js). */
+const WHERE = { ownId: chrome.runtime.id, edge: /\bEdg\//.test(navigator.userAgent) };
+
+/** What an address is, if it's a page the browser keeps extensions off. Tabhand's own pages are fine. */
+const restrictedAddress = (address) => restrictedPage(address, WHERE);
+
+/**
+ * The addresses a tab is on or heading to. Chrome hides a tab's address from an extension that has
+ * no permission for it, and chrome:// pages are outside <all_urls>, so there the debugger's own list
+ * of targets, which names every page, says where the tab is.
+ */
+async function addressesOf(tab) {
+  const addresses = [tab.url, tab.pendingUrl];
+  // A tab on its way to one of those pages still shows the page it left, and no pending address.
+  if (!tab.url || (tab.status === 'loading' && !tab.pendingUrl)) {
+    const targets = await chrome.debugger.getTargets().catch(() => []);
+    addresses.push(targets.find((target) => target.tabId === tab.id && target.type === 'page')?.url);
+  }
+  return addresses.filter(Boolean);
+}
+
+/** The page Chrome keeps extensions off that a tab is on or heading to, if it is on one. */
+async function restrictedPageOf(tab) {
+  for (const address of await addressesOf(tab)) {
+    const page = restrictedAddress(address);
+    if (page) return page;
+  }
+  return null;
 }
 
 /** A step cut short by another extension's frame; it may or may not have gone through. */
@@ -1182,6 +1261,10 @@ async function pastForeignFrames(tabId, call) {
         );
       }
       if (!extensions) {
+        // The tab itself on another extension's page is no frame to remove: it can't be controlled at all.
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        const restricted = tab && (await restrictedPageOf(tab));
+        if (restricted) throw new RestrictedPage(restricted);
         quietTabs.add(tabId);
         extensions = await removeForeignFrames(tabId);
         noteIssue({ kind: 'foreign-frames', tabId, extensions });
@@ -1726,6 +1809,9 @@ async function ownedTab(sessionId, tabId, { debug = true } = {}) {
       : refused(tabId, 'user', "That tab is the user's, not one of this session's.");
   }
   if (!debug) return tabId;
+  // Before attaching, which Chrome refuses on these pages with an error that says little.
+  const restricted = await restrictedPageOf(tab);
+  if (restricted) throw new RestrictedPage(restricted);
   await rememberUserTab(tab.windowId);
   lastUsed.set(tabId, Date.now());
   // A stuck tab is left as it is: attaching to it waits on the page, and probing says enough.
@@ -1815,6 +1901,8 @@ function normalizeUrl(input) {
       ? `http://${raw}`
       : `https://${raw}`;
   const url = new URL(withScheme);
+  const restricted = restrictedAddress(url.href);
+  if (restricted) throw new RestrictedPage(restricted);
   if (!ALLOWED_SCHEMES.has(url.protocol)) throw new Error(`Only http and https pages are allowed, not ${url.protocol}`);
   return url.href;
 }
@@ -1856,6 +1944,12 @@ async function waitForPage(tabId, before, timeoutMs) {
 async function documentReady(tabId, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    // Chrome drops the debugger too when the load lands on a page it keeps extensions off, and
+    // attaching again there only fails, over and over until the time is up.
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) return;
+    const restricted = await restrictedPageOf(tab);
+    if (restricted) throw new RestrictedPage(restricted);
     try {
       await attach(tabId);
       const { result } = await send(tabId, 'Runtime.evaluate', { expression: 'document.readyState', returnByValue: true });
@@ -3120,7 +3214,12 @@ const handlers = {
       await save();
     });
     await timed('attach', () => attachForOpen(tab.id));
-    const { loading = false } = target ? await timed('load', () => navigate(tab.id, target)) : {};
+    // A load that fails names the tab it was for, so the error can be explained by where the tab ended up.
+    const { loading = false } = target
+      ? await timed('load', () => navigate(tab.id, target)).catch((error) => {
+          throw Object.assign(error, { tabId: tab.id });
+        })
+      : {};
     // A page still loading would hold the cursor up until it arrives, which can be minutes.
     if (!cursorPresent(tab.id)) {
       if (loading) presentCursor(tab.id).catch(() => {});
