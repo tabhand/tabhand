@@ -83,41 +83,87 @@ function show(id, text) {
 }
 
 function agentRow(agent) {
-  const row = document.createElement('button');
-  row.type = 'button';
-  row.className = 'agent';
-  row.title = 'Show its tabs';
+  const row = document.createElement('div');
+  row.className = agent.paused ? 'agent held' : 'agent';
+  // The row opens the agent's tabs; its pill pauses or resumes just this agent (a sibling, since a
+  // button can't hold a button).
+  const open = document.createElement('button');
+  open.type = 'button';
+  open.className = 'open';
+  const tabless = !agent.tabs.length;
+  open.disabled = tabless;
+  if (!tabless) open.title = 'Show its tabs';
   const who = document.createElement('div');
   who.className = 'who';
   const name = document.createElement('b');
   name.textContent = agent.label;
   const tabs = document.createElement('span');
   const hosts = [...new Set(agent.tabs.map((tab) => host(tab.url)).filter(Boolean))];
-  tabs.textContent = state.paused ? `${plural(agent.tabs.length, 'tab')}, on hold` : [plural(agent.tabs.length, 'tab'), hosts.join(', ')].filter(Boolean).join(' · ');
+  if (state.paused) tabs.textContent = `${agent.tabs.length ? plural(agent.tabs.length, 'tab') : 'No tabs'}, on hold`;
+  else if (agent.paused) tabs.textContent = tabless ? 'No tabs, paused' : `${plural(agent.tabs.length, 'tab')}, paused`;
+  else tabs.textContent = [plural(agent.tabs.length, 'tab'), hosts.join(', ')].filter(Boolean).join(' · ');
   who.append(name, tabs);
   const live = document.createElement('i');
   live.className = 'live';
-  row.append(arrow(agent.theme), who, live);
-  row.addEventListener('click', async () => {
+  open.append(arrow(agent.theme), who, live);
+  open.addEventListener('click', async () => {
     const [tab] = agent.tabs;
+    if (!tab) return;
     await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
     await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
     window.close();
   });
+  row.append(open);
+  // Pausing every agent is the one switch while it is on; resuming that leaves these as they are.
+  if (!state.paused) {
+    const pill = document.createElement('button');
+    pill.type = 'button';
+    pill.className = agent.paused ? 'mini hot' : 'mini';
+    pill.textContent = agent.paused ? 'Resume' : 'Pause';
+    pill.setAttribute('aria-label', `${pill.textContent} ${agent.label}`);
+    pill.addEventListener('click', async () => {
+      pill.disabled = true;
+      const fresh = await ask({ type: 'set-agent-paused', sessionId: agent.id, paused: !agent.paused });
+      refreshes++;
+      state = fresh;
+      render();
+    });
+    row.append(pill);
+  }
   return row;
 }
 
 function render() {
   if (!state) return;
   const { paused, helper, outdated, agents, name, version } = state;
-  const kind = outdated ? 'outdated' : paused ? 'paused' : helper === 'missing' ? 'setup' : helper === 'standby' ? 'standby' : helper === 'off' ? 'away' : agents.length ? 'working' : 'ready';
+  // While every agent is paused as one, they are one list. Otherwise the ones the user paused one by one are listed apart.
+  const running = paused ? agents : agents.filter((agent) => !agent.paused);
+  const held = paused ? [] : agents.filter((agent) => agent.paused);
+  const kind = outdated
+    ? 'outdated'
+    : paused
+      ? 'paused'
+      : helper === 'missing'
+        ? 'setup'
+        : helper === 'standby'
+          ? 'standby'
+          : helper === 'off'
+            ? 'away'
+            : held.length && !running.length
+              ? 'held'
+              : agents.length
+                ? 'working'
+                : 'ready';
   document.body.dataset.state = kind;
 
   $('chip').textContent = name || 'Not named';
-  show('agents', agents.length && (kind === 'working' || kind === 'paused') ? true : null);
+  show('agents', running.length && (kind === 'working' || kind === 'paused') ? true : null);
   $('agents-label').textContent = paused ? 'Waiting' : 'Working now';
-  $('agents-count').textContent = String(agents.length);
-  $('agent-list').replaceChildren(...agents.map(agentRow));
+  $('agents-count').textContent = String(running.length);
+  $('agent-list').replaceChildren(...running.map(agentRow));
+  show('held-agents', held.length && (kind === 'working' || kind === 'held') ? true : null);
+  $('held-count').textContent = String(held.length);
+  $('held-list').replaceChildren(...held.map(agentRow));
 
   const toggle = $('toggle');
   toggle.className = paused ? 'pill hot' : 'pill';
@@ -138,6 +184,10 @@ function render() {
     headline('Agents are', 'paused.');
     show('lede', null);
     show('note', 'No agent can open or use a tab until you resume.');
+  } else if (kind === 'held') {
+    headline('Agents are', 'on hold.');
+    show('lede', null);
+    show('note', 'Press Resume next to an agent to let it carry on.');
   } else if (kind === 'outdated') {
     headline('Your helper is', 'older.');
     show('lede', `Tabhand’s helper on ${computer()} is older than the extension (${version}). Run this in ${terminal()}, then restart your agents:`);
@@ -163,7 +213,7 @@ function render() {
 
   // The cursor view takes the panel's body over.
   document.body.dataset.view = looking ? 'cursor' : 'main';
-  for (const id of ['agents', 'lede', 'command', 'toggle', 'note']) if (looking) $(id).hidden = true;
+  for (const id of ['agents', 'held-agents', 'lede', 'command', 'toggle', 'note']) if (looking) $(id).hidden = true;
   if (looking) headline('Make it', 'yours.');
   $('customize').hidden = !looking;
 
@@ -457,9 +507,14 @@ $('look-save').addEventListener('click', async () => {
   }, 1300);
 });
 
+let refreshes = 0;
 async function refresh() {
+  const mine = ++refreshes;
   try {
-    state = await ask({ type: 'panel' });
+    const fresh = await ask({ type: 'panel' });
+    // A later refresh (or a pill's reply) may already have drawn something newer.
+    if (mine !== refreshes) return;
+    state = fresh;
     if (opening) {
       opening = false;
       const carried = await chrome.storage.session
@@ -475,7 +530,9 @@ async function refresh() {
 }
 
 $('toggle').addEventListener('click', async () => {
-  state = await ask({ type: 'set-paused', paused: !state.paused });
+  const fresh = await ask({ type: 'set-paused', paused: !state.paused });
+  refreshes++;
+  state = fresh;
   render();
 });
 

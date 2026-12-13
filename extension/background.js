@@ -229,6 +229,7 @@ async function onHostMessage(message) {
     // of their debuggers (the cursor fades, the icon comes back). A returning agent reattaches.
     for (const tabId of session.tabIds) lastUsed.delete(tabId);
     await save();
+    updateBadge();
     return;
   }
   if (message.type === 'session-back') {
@@ -236,6 +237,7 @@ async function onHostMessage(message) {
     if (!session?.goneAt) return;
     delete session.goneAt;
     await save();
+    updateBadge();
     return;
   }
   if (message.type === 'session-ended') {
@@ -251,6 +253,9 @@ async function onHostMessage(message) {
     if (paused && message.cmd !== 'reload_extension') {
       throw new Error('The user paused Tabhand in Chrome. Ask them to click the Tabhand icon in Chrome’s toolbar and press Resume.');
     }
+    // list_tabs still answers: the bridge asks it in the agent's own session to learn whether Tabhand
+    // is on in each profile, and an error there would read as "not answering" and move the agent on.
+    if (sessions[message.sessionId]?.paused && !['reload_extension', 'list_tabs'].includes(message.cmd)) throw new AgentPaused();
     const params = message.params ?? {};
     // The look `tabhand cursor` set on the computer, if the agent's helper sent one (0.12 on).
     const look = cleanLook(message.look);
@@ -289,6 +294,8 @@ async function onHostMessage(message) {
 async function explainFailure(error, message) {
   if (error?.refusal || error instanceof RestrictedPage) return null;
   const text = String(error?.message ?? error);
+  // A step the pause cut short fails with Chrome's "not attached" or a stuck tab, not with the pause.
+  if (sessions[message.sessionId]?.paused && (errorFromChrome(text) || error instanceof Stuck)) return AGENT_PAUSED;
   if (!errorFromChrome(text)) return null;
   // Only a tab of the agent's own is looked at: a tab the step names that isn't, or none, gets the error as it was.
   const tabId = Number.isInteger(error?.tabId) ? error.tabId : message.params?.tabId;
@@ -321,10 +328,17 @@ function noteOldHelper(sessionId, cmd, result) {
   return { ...result, notes: [...(Array.isArray(result.notes) ? result.notes : []), oldHelperNote(VERSION)] };
 }
 
+/**
+ * Whether a paused agent shows in the panel and the badge: not one that has gone, with no tab left
+ * to its name. Its pause stays in its record, so it shows again if the agent comes back.
+ */
+const showsAsPaused = (session) => Boolean(session.paused) && !(session.goneAt && !session.tabIds.length);
+
 function updateBadge() {
   const missing = helper === 'missing' && !paused;
   const old = helperIsOld() && !paused;
-  chrome.action.setBadgeText({ text: paused ? 'OFF' : missing || old ? '!' : '' });
+  const agentsPaused = Object.values(sessions).filter(showsAsPaused).length;
+  chrome.action.setBadgeText({ text: paused ? 'OFF' : missing || old ? '!' : agentsPaused ? String(agentsPaused) : '' });
   chrome.action.setBadgeBackgroundColor({ color: missing || old ? '#d97706' : '#6b7280' });
   const named = profile.name ? ` in “${profile.name}”` : '';
   let title = `Tabhand is on${named}.`;
@@ -333,6 +347,7 @@ function updateBadge() {
   else if (old) title = `Tabhand needs an update: its helper on this computer is older than the extension. Run npx tabhand@latest setup in ${terminal}, then restart your agents.`;
   // Several profiles have Tabhand: a name tells agents which is which.
   else if (!profile.name && helper === 'standby') title += ' Name this profile so agents can tell it apart.';
+  if (!paused && agentsPaused) title += ` ${agentsPaused === 1 ? 'One agent is' : `${agentsPaused} agents are`} paused.`;
   chrome.action.setTitle({ title });
 }
 
@@ -347,17 +362,39 @@ async function setPaused(value) {
   updateBadge();
 }
 
+/**
+ * Pauses or resumes one agent (a session) in this profile. Its tabs let go of the debugger, and
+ * attach() keeps them off until it is resumed. The whole-profile pause is separate: resuming that
+ * leaves the agents the user paused one by one paused.
+ */
+async function setAgentPaused(sessionId, value) {
+  const session = sessions[sessionId];
+  if (!session) return;
+  if (value) session.paused = true;
+  else delete session.paused;
+  await save();
+  updateBadge();
+  // A tab that is attaching right now finishes first (attachNow lets go of it if it is too late).
+  if (value) await Promise.all([...session.tabIds].map(async (tabId) => {
+    await attaching.get(tabId)?.catch(() => {});
+    await detach(tabId);
+  }));
+}
+
 // ---------------------------------------------------------------- toolbar panel
 
 /** What the toolbar panel shows: the switch, the helper, the profile's name and each agent's tabs. */
 async function panelState() {
   await Promise.all([ready, profileReady, lookReady]);
   const agents = [];
-  for (const session of Object.values(sessions)) {
+  for (const [id, session] of Object.entries(sessions)) {
     const tabs = (await Promise.all(session.tabIds.map((tabId) => chrome.tabs.get(tabId).catch(() => null)))).filter(Boolean);
-    if (!tabs.length) continue;
+    // A paused agent stays listed without tabs, or it could never be resumed.
+    if (!tabs.length && !showsAsPaused(session)) continue;
     // The panel names each agent for what it is, in the colors it wears in its tabs.
     agents.push({
+      id,
+      paused: Boolean(session.paused),
       label: session.label,
       theme: lookOf(session).theme,
       tabs: tabs.map((tab) => ({ id: tab.id, windowId: tab.windowId, url: tab.url || tab.pendingUrl || '' })),
@@ -376,6 +413,13 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (message?.type === 'set-paused') {
     ready
       .then(() => setPaused(Boolean(message.paused)))
+      .then(panelState)
+      .then(reply);
+    return true;
+  }
+  if (message?.type === 'set-agent-paused') {
+    ready
+      .then(() => setAgentPaused(String(message.sessionId), Boolean(message.paused)))
       .then(panelState)
       .then(reply);
     return true;
@@ -631,6 +675,12 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 chrome.debugger.onDetach.addListener(onDebuggerDetach);
 
 /** Chrome has let go of a tab's debugger, for the given reason. */
+// A tab of a session the user paused is let go of on purpose: a drop there is not to be undone.
+const isLiveAgentTab = (tabId) => {
+  const owner = sessionOfTab(tabId);
+  return Boolean(owner) && !owner.paused;
+};
+
 function onDebuggerDetach(source, reason) {
   const { tabId } = source;
   if (tabId === undefined) return;
@@ -646,7 +696,7 @@ function onDebuggerDetach(source, reason) {
     // at its next step. Pause in the panel is the one stop button.
     cancels.set(tabId, [...(cancels.get(tabId) ?? []), Date.now()]);
     void removeCursorWithoutDebugger(tabId);
-  } else if (reason === 'target_closed' && sessionOfTab(tabId) && !tooManyReattaches(tabId)) {
+  } else if (reason === 'target_closed' && isLiveAgentTab(tabId) && !tooManyReattaches(tabId)) {
     // Noted at once, as a step waiting on the drop (see send) attaches as soon as it hears of it.
     quietTabs.add(tabId);
     reattaches.get(tabId).push(Date.now());
@@ -899,7 +949,10 @@ async function forgetTab(tabId) {
       changed = true;
     }
   }
-  if (changed) await save();
+  if (changed) {
+    await save();
+    updateBadge();
+  }
 }
 
 /**
@@ -1072,6 +1125,19 @@ class Canceled extends Error {
   }
 }
 
+/**
+ * What an agent hears when the user paused it from the toolbar panel: this agent, not Tabhand. It
+ * must not start the way the whole-profile pause does ("The user paused Tabhand"): the bridge reads
+ * that to move work to another Chrome profile (see PAUSED in host.mjs), and a paused agent must not
+ * get round its pause that way.
+ */
+const AGENT_PAUSED = "The user paused this agent in Tabhand. Ask them to open Tabhand's panel in Chrome's toolbar and press Resume next to it.";
+class AgentPaused extends Error {
+  constructor() {
+    super(AGENT_PAUSED);
+  }
+}
+
 /** The tab is on a page Chrome keeps every extension off; the message says so and what to do. */
 class RestrictedPage extends Error {
   constructor(page) {
@@ -1140,6 +1206,8 @@ async function waitUntil(condition, timeoutMs) {
 const attaching = new Map();
 
 async function attach(tabId) {
+  // Every way back onto a tab goes through here, so one check keeps a paused agent's tabs off.
+  if (sessionOfTab(tabId)?.paused) throw new AgentPaused();
   if (attached.has(tabId)) return;
   if (tooManyCancels(tabId)) {
     throw new Error(
@@ -1158,6 +1226,12 @@ async function attachNow(tabId) {
     if (!String(error?.message ?? error).includes('Another debugger is already attached')) throw error;
   }
   attached.add(tabId);
+  // The user may have paused the agent while this attached.
+  if (sessionOfTab(tabId)?.paused) {
+    attached.delete(tabId);
+    await chrome.debugger.detach({ tabId }).catch(() => {});
+    throw new AgentPaused();
+  }
   try {
     // sendNow, not send: send recovers from drops by attaching, which would wait on this.
     await sendNow(tabId, 'Page.enable', {}, ATTACH_MS);
@@ -1890,6 +1964,7 @@ async function endSession(sessionId) {
   }
   delete sessions[sessionId];
   await save();
+  updateBadge();
 }
 
 function normalizeUrl(input) {
@@ -1944,6 +2019,7 @@ async function waitForPage(tabId, before, timeoutMs) {
 async function documentReady(tabId, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (sessionOfTab(tabId)?.paused) throw new AgentPaused();
     // Chrome drops the debugger too when the load lands on a page it keeps extensions off, and
     // attaching again there only fails, over and over until the time is up.
     const tab = await chrome.tabs.get(tabId).catch(() => null);
@@ -3234,6 +3310,7 @@ const handlers = {
   async adopt_tab(sessionId, label, { tabId }, theme, look, cwd) {
     const owner = sessionEntryOfTab(tabId);
     if (!owner || owner[0] === sessionId) throw new Error(`Tab ${tabId} isn't another session's, so it can't be taken over.`);
+    if (owner[1].paused) throw new Error("That tab belongs to a session the user paused, so it can't be taken over.");
     let tab;
     try {
       tab = await chrome.tabs.get(tabId);
@@ -3547,7 +3624,8 @@ const handlers = {
       await attach(tabId);
       const session = dialog.sessionId ? frameBySession(tabId, dialog.sessionId) : null;
       await send(tabId, 'Page.handleJavaScriptDialog', { accept: accept !== false, ...(text !== undefined ? { promptText: String(text) } : {}) }, { session });
-    } catch {
+    } catch (error) {
+      if (error instanceof AgentPaused) throw error;
       // Already answered, most likely by the user in Chrome.
       dialogs.delete(tabId);
       return { ...(await describe(tabId)), notes: ['That dialog was already closed. Take a new snapshot.'] };
@@ -3705,13 +3783,16 @@ const handlers = {
     // tabs and tab groups are in no session, so they never appear.
     const left = [];
     for (const [id, other] of Object.entries(sessions)) {
-      if (id === sessionId) continue;
+      // A paused agent's tabs are not up for taking over: the user stopped that agent, not the tabs.
+      if (id === sessionId || other.paused) continue;
       for (const tabId of other.tabIds) {
         try {
           left.push({ ...(await describe(tabId)), sessionId: id });
         } catch {}
       }
     }
+    // A paused agent still sees its own tabs, and is told why every step fails (the bridge adds the note).
+    if (session?.paused) return { tabs, left: [], agentPaused: true };
     return { tabs, left };
   },
 

@@ -29,6 +29,7 @@ const profileLine = (p) =>
   (p.version ? `, Tabhand ${p.version}` : '') +
   (p.bridge ? ', runs the bridge' : '') +
   (p.tabs ? `, ${p.tabs === 1 ? 'one of your tabs' : `${p.tabs} of your tabs`}` : '') +
+  (p.agentPaused ? ', but the user paused you there: your steps fail until they press Resume next to you in Tabhand\'s panel' : '') +
   (p.chosen && p.state !== 'on'
     ? ". You chose it, so your new tabs can't open until it's back, unless you choose another profile."
     : p.newTabs

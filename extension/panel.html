@@ -75,7 +75,8 @@
         height: 46px;
         background: linear-gradient(transparent, var(--paper));
       }
-      [data-state='paused'] .paint {
+      [data-state='paused'] .paint,
+      [data-state='held'] .paint {
         filter: grayscale(0.85) brightness(1.02);
       }
       [data-state='setup'] .paint,
@@ -128,7 +129,8 @@
         letter-spacing: -0.01em;
         transform: rotate(-1deg);
       }
-      [data-state='paused'] .mark {
+      [data-state='paused'] .mark,
+      [data-state='held'] .mark {
         background: #6b7280;
         box-shadow: 0 6px 18px -6px rgba(60, 60, 70, 0.5);
       }
@@ -165,6 +167,9 @@
       .agent:hover {
         box-shadow: 0 0 0 1px rgba(22, 24, 23, 0.28);
       }
+      .agent .live {
+        margin-right: 2px;
+      }
       .agent svg {
         flex: none;
         filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.18));
@@ -193,8 +198,50 @@
         background: #34a26b;
         box-shadow: 0 0 0 4px rgba(52, 162, 107, 0.16);
       }
-      [data-state='paused'] .agent {
+      [data-state='paused'] .agent,
+      .agent.held .open {
         opacity: 0.62;
+      }
+      #held-agents {
+        margin-top: 12px;
+      }
+      .agent.held .live {
+        display: none;
+      }
+      /* The row opens the agent's tabs; its pill pauses or resumes that agent alone. */
+      .agent .open {
+        display: flex;
+        flex: 1;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+        padding: 0;
+        border: 0;
+        background: none;
+        text-align: left;
+      }
+      .agent .open:disabled {
+        cursor: default;
+      }
+      .mini {
+        flex: none;
+        padding: 6px 11px;
+        border: 0;
+        border-radius: 999px;
+        background: rgba(22, 24, 23, 0.07);
+        font: 600 11.5px/1 Geist, sans-serif;
+        letter-spacing: -0.01em;
+      }
+      .mini:hover {
+        background: rgba(22, 24, 23, 0.13);
+      }
+      .mini.hot {
+        background: var(--hot);
+        color: #fff;
+      }
+      .mini:disabled {
+        opacity: 0.5;
+        cursor: default;
       }
       [data-state='paused'] .live {
         display: none;
@@ -230,7 +277,7 @@
         padding: 9px 14px;
       }
       .pill:active,
-      .agent:active,
+      .agent .open:active,
       .code:active {
         transform: translateY(1px);
       }
@@ -611,6 +658,10 @@
       <section id="agents" hidden>
         <p class="label"><span id="agents-label"></span><b id="agents-count"></b></p>
         <div id="agent-list"></div>
+      </section>
+      <section id="held-agents" hidden>
+        <p class="label"><span>Paused</span><b id="held-count"></b></p>
+        <div id="held-list"></div>
       </section>
       <p class="lede" id="lede" hidden></p>
       <button class="code" id="command" type="button" title="Copy" hidden>

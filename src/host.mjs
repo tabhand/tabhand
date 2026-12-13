@@ -24,8 +24,12 @@ const SESSION_GRACE_MS = Number(process.env.TABHAND_SESSION_GRACE_MS) || 30_000;
  * the extension, which is what an npm side that wasn't updated looks like (test/version-drift.mjs).
  */
 const HELPER_VERSION = process.env.TABHAND_HELPER_VERSION === undefined ? VERSION : process.env.TABHAND_HELPER_VERSION || null;
-/** What the extension answers while the user has paused Tabhand in that Chrome profile. */
-const PAUSED = /^The user paused Tabhand/;
+/**
+ * What the extension answers while the user has paused Tabhand in that Chrome profile. A single
+ * agent the user paused answers differently ("The user paused this agent"), which must not match:
+ * this moves work to another profile, and a paused agent must stay where it was paused.
+ */
+export const PAUSED = /^The user paused Tabhand/;
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
 /** Lines between hosts carry answers too (a full-page screenshot can be several MB). */
 const MAX_RELAY_BYTES = 64 * 1024 * 1024;
@@ -841,6 +845,8 @@ export async function runHost() {
             version: cleanVersion(p.target ? p.target.standby.version : extensionVersion),
             bridge: !p.target,
             tabs: p.answer.ok ? (p.answer.result?.tabs ?? []).length : tabsAt(p.target, sessionId),
+            // The user paused this agent there: the profile is on, but this session's steps fail.
+            agentPaused: Boolean(p.answer.ok && p.answer.result?.agentPaused),
             newTabs: p === next,
             chosen: Boolean(route?.pinned && p === routed),
           })),
@@ -859,6 +865,9 @@ export async function runHost() {
       const notes = [];
       for (const p of found) {
         if (p.answer.ok) {
+          if (p.answer.result?.agentPaused) {
+            notes.push(`The user paused this agent in Tabhand${several ? ` in ${profileLabel(p.profile)}` : ''}. Every step there fails until they press Resume next to it in Tabhand's toolbar panel.`);
+          }
           for (const tab of p.answer.result?.tabs ?? []) {
             if (Number.isInteger(tab?.tabId)) homes.set(tab.tabId, { target: p.target, sessionId });
             tabs.push(several ? { ...tab, profile: profileLabel(p.profile) } : tab);
