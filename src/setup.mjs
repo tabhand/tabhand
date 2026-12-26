@@ -15,6 +15,7 @@ import * as windows from './windows.mjs';
 import { VERSION } from './version.mjs';
 import { compareVersions } from '../extension/versions.js';
 import { Interrupted, Region, Terminal, now, pick, waitFor } from './livery.mjs';
+import { connectedLine, nextStepLine, shouldWait, waitForConnection } from './extension-wait.mjs';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const tilde = (file) => file.replace(os.homedir(), '~');
@@ -117,9 +118,13 @@ const browserName = (browser) => BROWSER_NAMES[browser] ?? browser;
 /** "Chrome", "Chrome and Brave", "Chrome, Brave and Arc" (or "Brave or Arc"). */
 const listNames = (names, word = 'and') => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} ${word} ${names.at(-1)}`);
 
-/** Opens a page in the browser (macOS). The new tab also wakes an installed extension, so it connects sooner. */
+/**
+ * Opens a page in the browser (macOS). The new tab also wakes an installed extension, so it
+ * connects sooner. Tests set TABHAND_NO_OPEN: they must never open your browser.
+ */
 function openInBrowser(browser, url) {
   if (WINDOWS) return windows.openInBrowser(browser, url);
+  if (process.env.TABHAND_NO_OPEN) return;
   if (process.platform !== 'darwin' || !BROWSER_APPS[browser]) return;
   try {
     execFileSync('open', ['-a', BROWSER_APPS[browser], url], { stdio: 'ignore' });
@@ -174,14 +179,7 @@ async function reloadExtension() {
   return extensionInfo();
 }
 
-async function waitForChrome(timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if ((await status()).connected) return true;
-    await sleep(1000);
-  }
-  return false;
-}
+const waitForChrome = async (timeoutMs) => (await waitForConnection(async () => (await status()).connected, { timeoutMs })) === 'connected';
 
 /** How many copies of the extension the bridge knows of: each Chrome profile or browser it's in. */
 const connectedCount = (extension) => (extension ? (extension.known ? 1 + (extension.others?.length ?? 0) : 1) : 0);
@@ -310,6 +308,7 @@ async function setupLive({ keys, browserGiven, dryRun }) {
         (spinner) => [
           '',
           ...chosen.map((name) => `    ${t.coral('●')} ${browserName(name).padEnd(12)}${t.gray(fromCheckout ? 'load the extension there' : 'opened the Chrome Web Store · add Tabhand there')}`),
+          ...(fromCheckout ? [] : [`      ${t.gray(STORE_URL)}`]),
           '',
           `    ${t.coral(spinner)} ${t.gray(`Waiting for the extension. Enter finishes; ${listNames(names, 'and')} can connect later on ${names.length === 1 ? 'its' : 'their'} own.`)}`,
         ],
@@ -324,6 +323,7 @@ async function setupLive({ keys, browserGiven, dryRun }) {
       const waiting = Math.max(0, connected + chosen.length - now_);
       out(
         ...t.done(3, 'Browsers', now_ ? `connected in ${plural(now_, 'profile')}${extension?.profile?.name ? `, including "${extension.profile.name}"` : ''}` : 'not connected yet', [
+          ...(!waiting ? [t.coral(connectedLine(using.map((harness) => harness.name)))] : []),
           ...(waiting ? [t.italic(`${waiting === chosen.length ? listNames(names, 'and') : 'The rest'} connect${waiting === 1 && chosen.length === 1 ? 's' : ''} on ${waiting === 1 ? 'its' : 'their'} own once you add the extension${how === 'timeout' ? ' (stopped waiting after 5 minutes)' : ''}`)] : []),
         ]),
       );
@@ -339,7 +339,7 @@ async function setupLive({ keys, browserGiven, dryRun }) {
 
     // The end, as the toolbar panel opens.
     out('', ...t.ending(date, now_ ? ['Agents are', 'ready.'] : ['One more', 'step.']), '');
-    if (!now_) out(t.gray(' Add the extension, and it connects on its own.'));
+    if (!now_) out(t.gray(fromCheckout ? ' Load the extension, and it connects on its own.' : ` Add the extension from ${STORE_URL}, and it connects on its own.`));
     if (added.length && !dryRun) out(t.gray(' Sessions that were already open pick it up after a restart.'));
     if (dryRun) out(t.gray(' Dry run: nothing was changed.'));
   } catch (error) {
@@ -352,7 +352,8 @@ async function setupLive({ keys, browserGiven, dryRun }) {
   }
 }
 
-export async function setup({ harnesses: keys, yes = false, wait = true, browser: browserGiven, dryRun = false, log = console.log } = {}) {
+export async function setup({ harnesses: keys, yes = false, wait: asked, browser: browserGiven, dryRun = false, log = console.log } = {}) {
+  const wait = shouldWait(asked);
   // A person at a terminal gets the livery and the lists to tick; agents, scripts and --yes get
   // the plain lines below.
   if (!yes && wait && log === console.log && process.stdin.isTTY && process.stdout.isTTY) return setupLive({ keys, browserGiven, dryRun });
@@ -369,6 +370,8 @@ export async function setup({ harnesses: keys, yes = false, wait = true, browser
   const launcher = launcherPath();
   const missing = chosen.filter((harness) => harnessStatus(harness, launcher) !== 'set up');
   let added = 0;
+  // The agents Tabhand is in once this is done, which the connected line names.
+  const ready = () => chosen.filter((harness) => harnessStatus(harness, launcher) === 'set up').map((harness) => harness.name);
   if (!chosen.length) {
     log('– No agent apps found. Run `tabhand setup --harness <name>` to pick one.');
   } else if (missing.length && !(await confirm(`\nAdd Tabhand to ${missing.map((harness) => harness.name).join(', ')}?`, { yes }))) {
@@ -420,7 +423,7 @@ One last step: load the extension in Chrome (once).
      ${folder}`);
     if (!wait) return;
     log('\nWaiting for Chrome…');
-    log((await waitForChrome(5 * 60_000)) ? '✓ Chrome extension connected. All set.' : 'Not connected yet. Check with `tabhand status` once the extension is loaded.');
+    log((await waitForChrome(5 * 60_000)) ? connectedLine(ready()) : 'Not connected yet. Check with `tabhand status` once the extension is loaded.');
   } else {
     // Name only the browsers that are here; the others are registered for when they are.
     const elsewhere = others.filter(hasApp).map(browserName);
@@ -434,10 +437,10 @@ Already added it? Then it connects on its own in a moment.`);
     log('\nWaiting for Chrome…');
     if (await waitForChrome(5 * 60_000)) {
       const connected = await extensionInfo();
-      log(`✓ Chrome extension connected${connected ? ` (${describe(connected)})` : ''}. All set.`);
+      log(`${connectedLine(ready())}${connected ? ` (${describe(connected)})` : ''}`);
       if (connected) adviseOnCopies(connected, log);
     } else {
-      log('Not connected yet. Check with `tabhand status` once the extension is added.');
+      log(nextStepLine());
     }
   }
 }

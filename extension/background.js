@@ -9,6 +9,7 @@ import { badgeImage, tabhandBadge } from './badge.js';
 import { tabhandCursor } from './cursor.js';
 import { cleanName, isFrameRole, renderSnapshot } from './snapshot.js';
 import { errorFromChrome, explainRefusal, restrictedPage, restrictedPageMessage } from './restricted-pages.js';
+import { runCounter } from './review-nudge.js';
 import { cleanLook, themeFor } from './themes.js';
 import { helperOutdated, oldHelperNote } from './versions.js';
 import * as windows from './windows.js';
@@ -211,6 +212,9 @@ chrome.alarms.onAlarm.addListener(() => {
 });
 connect();
 
+/** Finished agent steps in this profile, kept on this computer for the review nudge in the toolbar panel. */
+const completedRuns = runCounter(chrome.storage.local);
+
 async function onHostMessage(message) {
   await Promise.all([ready, lookReady]);
   welcomePending = false;
@@ -279,6 +283,7 @@ async function onHostMessage(message) {
     const pdf = printing.get(stepTab);
     if (pdf) await Promise.race([pdf, sleep(PRINT_WAIT_MS)]);
     port?.postMessage({ type: 'response', id: message.id, ok: true, result: noteOldHelper(message.sessionId, message.cmd, result) });
+    completedRuns.note(message.cmd);
   } catch (error) {
     const said = (await explainFailure(error, message)) ?? String(error?.message ?? error);
     port?.postMessage({ type: 'response', id: message.id, ok: false, error: said, refusal: error?.refusal });
@@ -2482,7 +2487,107 @@ async function isFileField(tabId, target) {
   return node.nodeName === 'INPUT' && attributes.includes('type') && type?.toLowerCase() === 'file';
 }
 
-/** Clicks something that opens a file picker, with the picker intercepted; returns its field. */
+/**
+ * Runs in the page and lists its file fields (enabled <input type=file>) in page order, looking
+ * into shadow roots and same-origin frames. Called on an element with 'near' it lists the ones
+ * nearest it: the field of the label it is in, or those under the closest ancestor (crossing shadow
+ * roots) that has any. Called with 'all' on a document it lists every one in that document.
+ */
+const FIND_FILE_FIELDS = `function (scope) {
+  const isField = (element) => element.matches('input[type="file" i]') && !element.disabled;
+  const within = (root) => {
+    const found = [];
+    for (const element of root.querySelectorAll('*')) {
+      if (isField(element)) found.push(element);
+      if (element.shadowRoot) found.push(...within(element.shadowRoot));
+      if (element.matches('iframe, frame')) {
+        try {
+          if (element.contentDocument) found.push(...within(element.contentDocument));
+        } catch {}
+      }
+    }
+    return found;
+  };
+  if (scope === 'all') return within(this);
+  const control = this.closest('label')?.control;
+  if (control && isField(control)) return [control];
+  for (let node = this; node; node = node.parentNode || node.host) {
+    if (node.nodeType === Node.DOCUMENT_NODE) return within(node);
+    const found = node.nodeType === Node.ELEMENT_NODE && isField(node) ? [node] : within(node);
+    if (found.length) return found;
+  }
+  return [];
+}`;
+
+/** How the page's file fields read in an error, so an agent can tell them apart. */
+const DESCRIBE_FILE_FIELDS = `function () {
+  return this.map((field) => {
+    const attributes = ['id', 'name', 'accept', 'aria-label'].filter((name) => field.getAttribute(name)).map((name) => name + '="' + field.getAttribute(name).slice(0, 40) + '"');
+    return '<input type="file"' + (attributes.length ? ' ' + attributes.join(' ') : '') + '>';
+  });
+}`;
+
+/**
+ * The file fields a search found in one document, read back: how each reads, and the first one's
+ * backend node id. listId is the array the page gave (an object in that document's session).
+ */
+async function readFileFields(tabId, listId, session) {
+  const { result: described } = await send(tabId, 'Runtime.callFunctionOn', { objectId: listId, functionDeclaration: DESCRIBE_FILE_FIELDS, returnByValue: true }, { session });
+  const fields = described.value ?? [];
+  if (!fields.length) return { fields, nodeId: null };
+  const { result: first } = await send(tabId, 'Runtime.callFunctionOn', { objectId: listId, functionDeclaration: 'function () { return this[0]; }' }, { session });
+  const { node } = await send(tabId, 'DOM.describeNode', { objectId: first.objectId }, { session });
+  return { fields, nodeId: node.backendNodeId };
+}
+
+/**
+ * The file field a button was for, when clicking it opened no picker Tabhand could intercept: the
+ * page keeps its <input type=file> out of sight and opens it later, or from a script. Looks where a
+ * person would: the field of the button's label, then the closest ancestor with one, then the whole
+ * page, every frame and shadow root in it. It never guesses between several, and says so when the
+ * page has none, which is how a page that opens its picker with showOpenFilePicker() reads.
+ */
+async function fileFieldNear(tabId, target) {
+  const group = 'tabhand-file-fields';
+  const release = (session) => send(tabId, 'Runtime.releaseObjectGroup', { objectGroup: group }, { session }).catch(() => {});
+  const sessions = new Set([target.session ?? null]);
+  try {
+    const { object } = await send(tabId, 'DOM.resolveNode', { backendNodeId: target.nodeId, objectGroup: group }, { session: target.session });
+    const { result: near } = await send(tabId, 'Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: FIND_FILE_FIELDS, arguments: [{ value: 'near' }], objectGroup: group }, { session: target.session });
+    const closest = await readFileFields(tabId, near.objectId, target.session);
+    if (closest.fields.length === 1) return { nodeId: closest.nodeId, session: target.session };
+
+    let found = closest.fields.length ? [{ ...closest, session: target.session }] : [];
+    if (!found.length) {
+      // Nothing near it: the page's own document, then each frame Chrome runs in a process of its own.
+      for (const session of [null, ...(frameSessions.get(tabId)?.values() ?? [])]) {
+        sessions.add(session);
+        try {
+          const { result: all } = await send(tabId, 'Runtime.evaluate', { expression: `(${FIND_FILE_FIELDS}).call(document, 'all')`, objectGroup: group }, { session });
+          const read = await readFileFields(tabId, all.objectId, session);
+          if (read.fields.length) found.push({ ...read, session });
+        } catch {}
+      }
+    }
+    const fields = found.flatMap((each) => each.fields);
+    if (fields.length === 1) return { nodeId: found[0].nodeId, session: found[0].session };
+    if (!fields.length) {
+      throw new Error(
+        "Clicking that didn't open a file picker, and the page has no <input type=\"file\"> to fill. A page like that opens its picker with showOpenFilePicker(), which Tabhand can't fill. Ask the user to attach the file themselves, or look for another way in (a drag-and-drop area, an import by link).",
+      );
+    }
+    throw new Error(
+      `Clicking that didn't open a file picker, and the page has ${fields.length} file fields, so Tabhand won't guess which one is meant: ${fields.join(', ')}. Pass the ref of the right file field if the snapshot shows it, or the ref of the button that opens it, or ask the user to attach the file.`,
+    );
+  } finally {
+    for (const session of sessions) release(session);
+  }
+}
+
+/**
+ * Clicks something that opens a file picker, with the picker intercepted; returns its field. A
+ * click that opens none falls back to the page's own file field (see fileFieldNear).
+ */
 async function fileFieldFromPicker(tabId, sessionId, target) {
   const sessions = target.session ? [null, target.session] : [null];
   for (const session of sessions) {
@@ -2490,22 +2595,21 @@ async function fileFieldFromPicker(tabId, sessionId, target) {
     if (session) await send(tabId, 'Page.enable', {}, { session });
     await send(tabId, 'Page.setInterceptFileChooserDialog', { enabled: true }, { session });
   }
+  let chooser;
   try {
     const opened = waitForEvent(tabId, 'Page.fileChooserOpened', 5_000);
     const { x, y } = await elementCenter(tabId, target);
     await showCursor(tabId, sessionId, x, y, { click: true });
     await pressAt(tabId, x, y);
-    const chooser = await opened;
-    if (!chooser?.backendNodeId) {
-      throw new Error("Clicking that didn't open a file picker. Pass the ref of the file field, or of the button that opens the picker.");
-    }
-    const frame =
-      (chooser.sessionId ? frameBySession(tabId, chooser.sessionId) : null) ??
-      (chooser.frameId && chooser.frameId !== topFrameId(tabId) ? frameByFrameId(tabId, chooser.frameId) : null);
-    return { nodeId: chooser.backendNodeId, session: frame };
+    chooser = await opened;
   } finally {
     for (const session of sessions) await send(tabId, 'Page.setInterceptFileChooserDialog', { enabled: false }, { session }).catch(() => {});
   }
+  if (!chooser?.backendNodeId) return fileFieldNear(tabId, target);
+  const frame =
+    (chooser.sessionId ? frameBySession(tabId, chooser.sessionId) : null) ??
+    (chooser.frameId && chooser.frameId !== topFrameId(tabId) ? frameByFrameId(tabId, chooser.frameId) : null);
+  return { nodeId: chooser.backendNodeId, session: frame };
 }
 
 /** Runs on the file field in the page: hands it the files as if the user had picked them. */

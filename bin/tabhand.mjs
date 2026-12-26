@@ -13,7 +13,8 @@ const HELP = `Tabhand: let your AI agents use your own Chrome, in background tab
   tabhand setup     Install Tabhand, add it to the agents on this machine, and connect Chrome
                       --harness claude,codex   only these agents (default: every one found)
                       --yes                    don't ask before changing agent settings
-                      --no-wait                don't wait for Chrome to connect
+                      --wait / --no-wait       wait for Chrome to connect, or don't (default: wait
+                                               when run in a terminal, never otherwise)
                       --dry-run                show the whole setup and change nothing
                       --browser brave          only this browser (default: Chrome, Brave, Edge
                                                and on macOS Dia, installed or not, so the
@@ -44,7 +45,7 @@ try {
     case 'setup': {
       const { setup } = await import('../src/setup.mjs');
       const harnesses = flag('--harness')?.split(',').map((key) => key.trim()).filter(Boolean);
-      await setup({ harnesses, yes: has('--yes', '-y'), wait: !has('--no-wait'), browser: flag('--browser'), dryRun: has('--dry-run') });
+      await setup({ harnesses, yes: has('--yes', '-y'), wait: has('--no-wait') ? false : has('--wait') ? true : undefined, browser: flag('--browser'), dryRun: has('--dry-run') });
       break;
     }
     case 'status':

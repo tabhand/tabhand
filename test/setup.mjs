@@ -25,6 +25,7 @@ const env = {
   ...process.env,
   HOME: home,
   TABHAND_NO_HARNESS_CLIS: '1',
+  TABHAND_NO_OPEN: '1',
   TABHAND_HOME: '',
   TABHAND_DATA_DIR: '',
   XDG_CONFIG_HOME: '',

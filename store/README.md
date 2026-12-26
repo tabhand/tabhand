@@ -62,7 +62,7 @@ Lets AI agents running on the user's computer browse in Chrome tabs of their own
 | debugger | Tabhand drives only the tabs an AI agent opened: it reads the page (accessibility tree, screenshots) and makes the agent's clicks and typing through the Chrome DevTools Protocol, which works while the tab stays in the background. It never attaches to the user's own tabs. |
 | nativeMessaging | Connects to the Tabhand helper on the user's computer (installed with `npx tabhand setup`), which relays requests from the user's own AI agents. No remote servers are involved. |
 | tabGroups | Keeps each agent's tabs in a tab group named after the agent, so the user sees what each agent opened. |
-| storage | Remembers which tabs belong to which agent and whether the user paused Tabhand, in session storage that's cleared when Chrome restarts. |
+| storage | Remembers which tabs belong to which agent and whether the user paused Tabhand, in session storage that's cleared when Chrome restarts, and keeps the profile's name, the cursor look, and a local count of finished steps with whether the review reminder was dismissed, in local storage. Nothing in it leaves Chrome. |
 | alarms | Periodically reconnects to the local helper and releases tabs an agent stopped using. |
 | scripting | Shows the agent's cursor and tab icon in the agent's tabs, and removes other extensions' pop-up frames from those tabs, which would otherwise block the debugger. |
 | Host permission (all sites) | The user's agents can be asked to work on any website, so Tabhand needs access to the pages they open. It acts only in tabs an agent opened. |

@@ -463,7 +463,7 @@ export async function runMcpServer({ label, theme } = {}) {
 
   tool(
     'browser_upload_file',
-    'Attach files from this computer to the page, as if the user picked them. Pass the ref of a file field, or of the button that opens a file picker (no system dialog appears).',
+    'Attach files from this computer to the page, as if the user picked them. Pass the ref of a file field, or of the button that opens a file picker (no system dialog appears). If the button opens no picker, the page’s own file field is used, when it has exactly one.',
     {
       tabId,
       ref: z.string().describe('Ref of the file field, or of the button that opens the file picker.'),

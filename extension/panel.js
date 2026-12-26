@@ -4,6 +4,7 @@
 
 import { ICONS, cleanLook, glyphShape, isColor, themeFor } from './themes.js';
 import { MAX_ICON_BYTES, parseGlyphSvg } from './glyph-svg.js';
+import { DISMISSED_KEY, RUNS_KEY, nudgeDue } from './review-nudge.js';
 
 const $ = (id) => document.getElementById(id);
 const SETUP_COMMAND = 'npx tabhand setup';
@@ -24,6 +25,8 @@ let draft = { mode: 'own', name: '', color: '#e0573c', icon: 'initial', iconShap
 const SWATCHES = ['#E0573C', '#F97316', '#EAB308', '#16A34A', '#0891B2', '#2563EB', '#7C3AED', '#DB2777', '#1F2937'];
 const ICON_NAMES = { initial: 'First letter of the name', sparkle: 'Sparkle', bolt: 'Bolt', star: 'Star', heart: 'Heart', diamond: 'Diamond', dot: 'Dot', check: 'Check', prompt: 'Prompt', cube: 'Cube', none: 'No icon' };
 let dismissed = false;
+/** Whether the review nudge shows: enough finished steps, and not dismissed (see review-nudge.js). */
+let nudging = false;
 let saidSomething = 0;
 
 const ask = (message) => chrome.runtime.sendMessage(message);
@@ -231,6 +234,7 @@ function render() {
   $('footer-text').replaceChildren(...(editing ? [`Tabhand ${version}`] : ['This profile: ', Object.assign(document.createElement('b'), { textContent: name || 'not named' })]));
   $('footer-link').textContent = looking ? 'Back' : editing ? (inWindow ? 'Close' : 'Cancel') : name ? 'Rename' : 'Name it';
   $('settings').hidden = inWindow;
+  $('review').hidden = !nudging || inWindow || looking;
 }
 
 // ---------------------------------------------------------------- the cursor look
@@ -511,10 +515,11 @@ let refreshes = 0;
 async function refresh() {
   const mine = ++refreshes;
   try {
-    const fresh = await ask({ type: 'panel' });
+    const [fresh, kept] = await Promise.all([ask({ type: 'panel' }), chrome.storage.local.get([RUNS_KEY, DISMISSED_KEY])]);
     // A later refresh (or a pill's reply) may already have drawn something newer.
     if (mine !== refreshes) return;
     state = fresh;
+    nudging = nudgeDue(kept);
     if (opening) {
       opening = false;
       const carried = await chrome.storage.session
@@ -528,6 +533,16 @@ async function refresh() {
     render();
   } catch {}
 }
+
+// Opening the reviews page or pressing × both end the nudge for good.
+const endNudge = async () => {
+  await chrome.storage.local.set({ [DISMISSED_KEY]: true });
+  refreshes++;
+  nudging = false;
+  render();
+};
+$('review-link').addEventListener('click', endNudge);
+$('review-dismiss').addEventListener('click', endNudge);
 
 $('toggle').addEventListener('click', async () => {
   const fresh = await ask({ type: 'set-paused', paused: !state.paused });

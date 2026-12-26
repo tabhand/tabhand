@@ -363,6 +363,46 @@
         flex-shrink: 0;
         gap: 10px;
       }
+      /* After a few finished steps: one quiet line asking for a review, gone for good once dismissed. */
+      .review {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding: 6px 6px 6px 16px;
+        border-top: 1px solid var(--line);
+        color: var(--mute);
+        font-size: 11px;
+        line-height: 1.2;
+      }
+      .review a {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: var(--mute);
+        text-decoration: none;
+      }
+      .review a:hover {
+        color: var(--ink);
+        text-decoration: underline;
+        text-underline-offset: 3px;
+      }
+      .review button {
+        flex: none;
+        width: 18px;
+        height: 18px;
+        padding: 0;
+        border: 0;
+        border-radius: 6px;
+        background: none;
+        color: var(--mute);
+        font-size: 15px;
+        line-height: 1;
+      }
+      .review button:hover {
+        background: var(--line);
+        color: var(--ink);
+      }
       /* The gear: settings, where agents' cursor look lives. */
       .gear {
         flex: none;
@@ -726,6 +766,11 @@
         <button class="link" id="footer-link" type="button"></button>
       </span>
     </footer>
+
+    <aside class="review" id="review" hidden>
+      <a id="review-link" href="https://chromewebstore.google.com/detail/tabhand/gcpbhianocgipfljeephofdmbpahkmei/reviews" target="_blank" rel="noopener">Tabhand working for you? Leave a quick review →</a>
+      <button id="review-dismiss" type="button" title="Don’t show this again" aria-label="Dismiss">×</button>
+    </aside>
 
     <script type="module" src="panel.js"></script>
   </body>
