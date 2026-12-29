@@ -349,7 +349,7 @@ function updateBadge() {
   let title = `Tabhand is on${named}.`;
   if (paused) title = `Tabhand is paused${named}.`;
   else if (missing) title = `Tabhand needs one more step: run npx tabhand setup in ${terminal}.`;
-  else if (old) title = `Tabhand needs an update: its helper on this computer is older than the extension. Run npx tabhand@latest setup in ${terminal}, then restart your agents.`;
+  else if (old) title = `Tabhand needs an update: its helper on this computer is older than the extension. Run npx tabhand@latest update in ${terminal}, then restart your agents.`;
   // Several profiles have Tabhand: a name tells agents which is which.
   else if (!profile.name && helper === 'standby') title += ' Name this profile so agents can tell it apart.';
   if (!paused && agentsPaused) title += ` ${agentsPaused === 1 ? 'One agent is' : `${agentsPaused} agents are`} paused.`;
@@ -754,7 +754,7 @@ async function onDialog(tabId, { type, message, defaultPrompt }, sessionId = nul
   }
   if (!helperAnswersDialogs) {
     // An older helper has no way to pass the question on to the agent: answer Cancel and say so.
-    const note = `The page asked "${text}" in a ${type} dialog, and Tabhand answered Cancel. Run \`npx tabhand@latest setup\` to let agents answer dialogs.`;
+    const note = `The page asked "${text}" in a ${type} dialog, and Tabhand answered Cancel. Run \`npx tabhand@latest update\` to let agents answer dialogs.`;
     dialogNotes.set(tabId, [...(dialogNotes.get(tabId) ?? []), note]);
     await sendNow(tabId, 'Page.handleJavaScriptDialog', { accept: false }, WATCHDOG_MS, session).catch(() => {});
     return;

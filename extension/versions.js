@@ -28,4 +28,4 @@ export function helperOutdated(helperVersion, extensionVersion) {
 
 /** What an agent is told, once per session, when the helper on this computer is older. */
 export const oldHelperNote = (extensionVersion) =>
-  `The Tabhand helper on this computer is older than the extension (${extensionVersion}). Ask the user to run npx tabhand@latest setup in a terminal, then restart this agent.`;
+  `The Tabhand helper on this computer is older than the extension (${extensionVersion}). Ask the user to run npx tabhand@latest update in a terminal, then restart this agent.`;

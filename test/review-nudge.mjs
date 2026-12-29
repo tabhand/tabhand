@@ -1,8 +1,8 @@
-// The review nudge in the toolbar panel: one quiet line at the bottom, shown after an agent has
-// finished five steps in this profile and gone for good once dismissed. The count lives in
+// The review nudge in the toolbar panel: a star strip at the bottom, shown after an agent has
+// finished five steps in this profile and gone for good once a star or the × is pressed. The count lives in
 // chrome.storage.local and nowhere else. Checks the threshold and what counts, then runs it in a
 // throwaway Chrome for Testing profile: real steps from an agent, the panel before and after the
-// fifth, the review link, the × button, a reopened panel, and a screenshot of the panel with the
+// fifth, the five stars (at rest and under the pointer), the × button, a reopened panel, and a screenshot of the panel with the
 // nudge (TABHAND_SHOTS picks the folder, /tmp by default).
 //
 //   node test/review-nudge.mjs
@@ -125,13 +125,23 @@ try {
           `(() => {
             const bar = document.getElementById('review');
             const box = bar.getBoundingClientRect();
+            const stars = [...bar.querySelectorAll('.star')];
+            const dismiss = document.getElementById('review-dismiss').getBoundingClientRect();
+            const inside = [...bar.children, ...stars].every((el) => {
+              const r = el.getBoundingClientRect();
+              return r.left >= box.left - 0.5 && r.right <= box.right + 0.5 && r.top >= box.top - 0.5 && r.bottom <= box.bottom + 0.5;
+            });
             return {
               shown: !bar.hidden && box.height > 0,
               text: bar.innerText.replace(/\\s+/g, ' ').trim(),
-              href: document.getElementById('review-link').href,
+              stars: stars.map((star) => ({ href: star.href, target: star.target, rel: star.rel, label: star.getAttribute('aria-label'), fill: getComputedStyle(star.querySelector('svg')).fill })),
               lastInPage: bar.previousElementSibling?.tagName === 'FOOTER' && bar.nextElementSibling?.tagName === 'SCRIPT',
               height: Math.round(box.height),
-              overflowing: document.getElementById('review-link').scrollWidth > document.getElementById('review-link').clientWidth,
+              width: Math.round(box.width),
+              overflowing: bar.scrollWidth > bar.clientWidth || document.body.scrollWidth > 300 || !inside,
+              oneLine: new Set([...bar.children].map((el) => Math.round(el.getBoundingClientRect().top + el.getBoundingClientRect().height / 2))).size === 1,
+              starBoxes: stars.map((star) => { const r = star.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; }),
+              dismissBox: { x: dismiss.left + dismiss.width / 2, y: dismiss.top + dismiss.height / 2 },
               state: document.body.dataset.state,
             };
           })()`,
@@ -156,9 +166,11 @@ try {
   await call('browser_snapshot', { tabId });
   check('the fifth is counted', (await until(async () => (await runs()) === 5)) === true, String(await runs()));
   const shown = await until(async () => (await panel.read()).shown && (await panel.read()));
-  check('the panel shows one line asking for a review', shown && shown.text === 'Tabhand working for you? Leave a quick review → ×', JSON.stringify(shown));
-  check('it links to the reviews page', shown && shown.href === REVIEWS, shown?.href);
-  check('it is the last thing on the page, one line high, with nothing cut off', shown && shown.lastInPage && shown.height < 40 && !shown.overflowing, JSON.stringify(shown));
+  check('the panel shows the question, five stars and a ×', shown && shown.text === 'Enjoying Tabhand? ×' && shown.stars.length === 5, JSON.stringify(shown));
+  check('every star links to the reviews page, in a new tab', shown && shown.stars.every((star) => star.href === REVIEWS && star.target === '_blank' && star.rel === 'noopener'), JSON.stringify(shown?.stars));
+  check('the stars are labelled 1 to 5', shown && shown.stars.every((star, i) => star.label === `Rate Tabhand ${i + 1} star${i ? 's' : ''}`), JSON.stringify(shown?.stars.map((star) => star.label)));
+  check('every star starts as a clean outline', shown && shown.stars.every((star) => star.fill === 'none'), JSON.stringify(shown?.stars.map((star) => star.fill)));
+  check('it is the last thing on the page, on one line at 300 px, with nothing cut off', shown && shown.lastInPage && shown.width === 300 && shown.height < 40 && shown.oneLine && !shown.overflowing, JSON.stringify({ ...shown, stars: undefined, starBoxes: undefined }));
   check('and the rest of the panel is as it was', shown && shown.state === 'working', shown?.state);
 
   // At twice the pixel density, whatever screen the test runs on.
@@ -167,7 +179,7 @@ try {
   const png = await devtools.send('Page.captureScreenshot', { format: 'png', clip: { ...clip, scale: 1 } }, panel.session);
   await devtools.send('Emulation.clearDeviceMetricsOverride', {}, panel.session);
   fs.mkdirSync(shots, { recursive: true });
-  const shot = path.join(shots, 'tabhand-v019-panel.png');
+  const shot = path.join(shots, 'tabhand-v0191-panel.png');
   fs.writeFileSync(shot, Buffer.from(png.data, 'base64'));
   check('the panel screenshot is saved', fs.statSync(shot).size > 5000, shot);
 
@@ -175,9 +187,19 @@ try {
   const after = await call('browser_snapshot', { tabId });
   check("the agent's steps carry on", !after.error && /Hello from \/one/.test(after.text));
 
-  // The review link ends it too: the panel has done its asking once the reviews page is open.
-  await evaluate(panel.session, `document.getElementById('review-link').addEventListener('click', (event) => event.preventDefault(), true); document.getElementById('review-link').click(); true`);
-  check('pressing the review link dismisses it for good', (await until(async () => (await stored())[DISMISSED_KEY] === true)) === true && (await panel.read()).shown === false);
+  // Pointing at star k fills stars 1 to k and leaves the rest as outlines.
+  const fills = () => evaluate(panel.session, `[...document.querySelectorAll('#review .star svg')].map((svg) => getComputedStyle(svg).fill !== 'none')`);
+  const pointAt = async (box) => devtools.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: box.x, y: box.y }, panel.session);
+  await pointAt(shown.starBoxes[2]);
+  check('pointing at the third star fills stars 1 to 3', (await until(async () => JSON.stringify(await fills()) === '[true,true,true,false,false]')) === true, JSON.stringify(await fills()));
+  await pointAt(shown.starBoxes[4]);
+  check('pointing at the fifth fills all five', (await until(async () => JSON.stringify(await fills()) === '[true,true,true,true,true]')) === true, JSON.stringify(await fills()));
+  await pointAt(shown.dismissBox);
+  check('and moving off the stars empties them again', (await until(async () => JSON.stringify(await fills()) === '[false,false,false,false,false]')) === true, JSON.stringify(await fills()));
+
+  // A star ends it too: the panel has done its asking once the reviews page is open.
+  await evaluate(panel.session, `for (const star of document.querySelectorAll('#review .star')) star.addEventListener('click', (event) => event.preventDefault(), true); document.querySelectorAll('#review .star')[2].click(); true`);
+  check('pressing a star dismisses it for good', (await until(async () => (await stored())[DISMISSED_KEY] === true)) === true && (await panel.read()).shown === false);
   await evaluate(sw, `chrome.storage.local.remove('${DISMISSED_KEY}')`);
 
   // ×

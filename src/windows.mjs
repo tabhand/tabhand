@@ -42,7 +42,7 @@ export function writeLaunchers() {
   const start = (args) =>
     [
       '@echo off',
-      'rem Starts Tabhand. Written by `tabhand setup`; run that again to update it.',
+      'rem Starts Tabhand. Written by `tabhand setup`; run `tabhand update` to update it.',
       'setlocal',
       'set "NODE_OPTIONS="',
       'set "NODE_PATH="',

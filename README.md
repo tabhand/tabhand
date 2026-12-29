@@ -69,7 +69,7 @@ Read the [architecture deep dive](https://tabhand.dev/blog/how-tabhand-works), o
 
 **Agents (19):** Claude Code, Codex, OpenCode, Cursor, Gemini CLI, Qwen Code, VS Code (Copilot), Copilot CLI, Kiro, Amp, Factory Droid, Warp, Junie, Antigravity, Devin Desktop, Windsurf, Claude Desktop, Cline and Zed. Any other MCP client can run `~/.tabhand/bin/tabhand mcp`.
 
-`tabhand status` checks the install and each agent, `tabhand remove` undoes it all, and `npx tabhand@latest setup` updates. See [the setup docs](https://tabhand.dev/docs#setup) for `--harness` and per-browser steps.
+`tabhand status` checks the install and each agent, `tabhand remove` undoes it all, and `npx tabhand@latest update` updates the helper in a few seconds, with no questions: your agents and browsers stay as they are, so restart any open agent sessions afterwards. See [the setup docs](https://tabhand.dev/docs#setup) for `--harness` and per-browser steps.
 
 ## Tools
 

@@ -19,6 +19,9 @@ const HELP = `Tabhand: let your AI agents use your own Chrome, in background tab
                       --browser brave          only this browser (default: Chrome, Brave, Edge
                                                and on macOS Dia, installed or not, so the
                                                extension works in one you install later)
+  tabhand update    Update the helper to this version with no questions (also: upgrade); your
+                    agents and extension stay as they are. Run it as npx tabhand@latest update
+                      --browser brave          only this browser (default: as setup)
   tabhand status    Check the install, the Chrome connection and each agent
   tabhand remove    Take Tabhand out of your agents and off this machine
   tabhand cursor    Show or set the name, color and icon every agent's cursor uses on this machine
@@ -46,6 +49,13 @@ try {
       const { setup } = await import('../src/setup.mjs');
       const harnesses = flag('--harness')?.split(',').map((key) => key.trim()).filter(Boolean);
       await setup({ harnesses, yes: has('--yes', '-y'), wait: has('--no-wait') ? false : has('--wait') ? true : undefined, browser: flag('--browser'), dryRun: has('--dry-run') });
+      break;
+    }
+    case 'update':
+    case 'upgrade': {
+      const { update } = await import('../src/setup.mjs');
+      const result = await update({ browser: flag('--browser') });
+      if (!result.installed) process.exitCode = 1;
       break;
     }
     case 'status':

@@ -25,6 +25,7 @@ Windows-only code lives in `src/windows.mjs` and `extension/windows.js`. The sha
 - `node test/setup-windows.mjs` does the same on Windows, with the registry entries under a key of the test's own, and checks that agents' own `mcp add` commands get called through cmd.exe.
 - On Windows the tests that start a browser need `TABHAND_TEST_BROWSER` set to Chrome for Testing's `chrome.exe`.
 - `node test/setup-wait.mjs` checks, with no browser, the wait at the end of `tabhand setup` for the extension to connect: the `✓ Extension connected — ready in <agents>` line, the next step when it times out, polling until the deadline, and that setup only waits for a person at a terminal (or with `--wait`), so agents and CI that run it are never held up.
+- `node test/update.mjs` runs `tabhand update` in a throwaway home folder: nothing installed yet, an install from an older version, and one already current. It checks that no question is asked, nothing waits for a browser, and the agents' configs stay as they are.
 - `node test/package.mjs` packs the npm package, installs the tarball, and runs setup from it.
 - `node test/activator.mjs` checks, on macOS, that the helper the bridge starts to hand the front back to your app goes away with the bridge, even when the bridge is killed, and that a new bridge stops helpers an older Tabhand left running and nothing else.
 - `node test/arc.mjs` checks, on macOS, that a bridge Arc starts stays connected but out of agents' way.

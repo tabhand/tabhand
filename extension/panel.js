@@ -8,7 +8,7 @@ import { DISMISSED_KEY, RUNS_KEY, nudgeDue } from './review-nudge.js';
 
 const $ = (id) => document.getElementById(id);
 const SETUP_COMMAND = 'npx tabhand setup';
-const UPDATE_COMMAND = 'npx tabhand@latest setup';
+const UPDATE_COMMAND = 'npx tabhand@latest update';
 // Chrome closes a toolbar popup when it asks for a permission or opens a file chooser, so both
 // happen in this same page opened as a small window of its own.
 const openedAs = location.hash.slice(1);
@@ -534,14 +534,14 @@ async function refresh() {
   } catch {}
 }
 
-// Opening the reviews page or pressing × both end the nudge for good.
+// Pressing a star (which opens the reviews page) or × ends the nudge for good.
 const endNudge = async () => {
   await chrome.storage.local.set({ [DISMISSED_KEY]: true });
   refreshes++;
   nudging = false;
   render();
 };
-$('review-link').addEventListener('click', endNudge);
+for (const star of document.querySelectorAll('#review-stars .star')) star.addEventListener('click', endNudge);
 $('review-dismiss').addEventListener('click', endNudge);
 
 $('toggle').addEventListener('click', async () => {

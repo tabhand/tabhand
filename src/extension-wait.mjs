@@ -15,8 +15,18 @@ export const shouldWait = (asked, terminal = interactive()) => asked ?? terminal
 /** "Claude Code", "Claude Code and Codex", "Claude Code, Codex and Cursor". */
 const names = (agents) => (agents.length < 2 ? agents.join('') : `${agents.slice(0, -1).join(', ')} and ${agents.at(-1)}`);
 
+/** The agents the connected line names before it counts the rest, so it never wraps. */
+const NAMED = 3;
+
 /** The line printed the moment the extension connects. */
-export const connectedLine = (agents) => `✓ Extension connected — ready in ${agents.length ? names(agents) : 'your agents once you add Tabhand to one'}`;
+export const connectedLine = (agents) => {
+  const ready = !agents.length
+    ? 'your agents once you add Tabhand to one'
+    : agents.length <= NAMED
+      ? names(agents)
+      : `${agents.slice(0, NAMED).join(', ')} and ${agents.length - NAMED} more`;
+  return `✓ Extension connected — ready in ${ready}`;
+};
 
 /** What to do next when setup stops waiting before the extension connected. */
 export const nextStepLine = (how = 'timeout', url = STORE_URL) =>

@@ -363,43 +363,71 @@
         flex-shrink: 0;
         gap: 10px;
       }
-      /* After a few finished steps: one quiet line asking for a review, gone for good once dismissed. */
+      /* After a few finished steps: a warm dock under the footer asking for a rating, gone for good
+         once a star or the × is pressed. Stars rest as outlines; pointing at or focusing star k fills
+         stars 1 to k. */
       .review {
         display: flex;
         align-items: center;
-        justify-content: space-between;
-        gap: 6px;
-        padding: 6px 6px 6px 16px;
+        gap: 8px;
+        padding: 8px 8px 8px 16px;
         border-top: 1px solid var(--line);
-        color: var(--mute);
-        font-size: 11px;
-        line-height: 1.2;
+        background: rgba(240, 169, 59, 0.07);
+        font-size: 12px;
+        line-height: 1;
       }
-      .review a {
-        overflow: hidden;
-        text-overflow: ellipsis;
+      .review-ask {
+        margin-right: auto;
+        font-weight: 500;
+        letter-spacing: -0.005em;
         white-space: nowrap;
-        color: var(--mute);
-        text-decoration: none;
       }
-      .review a:hover {
-        color: var(--ink);
-        text-decoration: underline;
-        text-underline-offset: 3px;
-      }
-      .review button {
+      .stars {
         flex: none;
-        width: 18px;
-        height: 18px;
+        display: flex;
+        gap: 1px;
+      }
+      .star {
+        display: block;
+        padding: 3px;
+        border-radius: 6px;
+        color: rgba(22, 24, 23, 0.3);
+        line-height: 0;
+      }
+      .star svg {
+        fill: none;
+        transition: fill 0.12s ease;
+      }
+      .star:hover,
+      .star:has(~ .star:hover),
+      .star:focus-visible,
+      .star:has(~ .star:focus-visible) {
+        color: #d9902f;
+      }
+      .star:hover svg,
+      .star:has(~ .star:hover) svg,
+      .star:focus-visible svg,
+      .star:has(~ .star:focus-visible) svg {
+        fill: #f2b44d;
+      }
+      .star:focus-visible,
+      .review-dismiss:focus-visible {
+        outline: 2px solid #d9902f;
+        outline-offset: -1px;
+      }
+      .review-dismiss {
+        flex: none;
+        width: 20px;
+        height: 20px;
         padding: 0;
         border: 0;
         border-radius: 6px;
         background: none;
         color: var(--mute);
-        font-size: 15px;
+        font-size: 16px;
         line-height: 1;
       }
-      .review button:hover {
+      .review-dismiss:hover {
         background: var(--line);
         color: var(--ink);
       }
@@ -768,8 +796,15 @@
     </footer>
 
     <aside class="review" id="review" hidden>
-      <a id="review-link" href="https://chromewebstore.google.com/detail/tabhand/gcpbhianocgipfljeephofdmbpahkmei/reviews" target="_blank" rel="noopener">Tabhand working for you? Leave a quick review →</a>
-      <button id="review-dismiss" type="button" title="Don’t show this again" aria-label="Dismiss">×</button>
+      <span class="review-ask">Enjoying Tabhand?</span>
+      <span class="stars" id="review-stars">
+        <a class="star" href="https://chromewebstore.google.com/detail/tabhand/gcpbhianocgipfljeephofdmbpahkmei/reviews" target="_blank" rel="noopener" aria-label="Rate Tabhand 1 star" title="1 star"><svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.2l2.7 5.6 6.1.8-4.5 4.2 1.1 6.1L12 17l-5.4 2.9 1.1-6.1L3.2 9.6l6.1-.8z"/></svg></a>
+        <a class="star" href="https://chromewebstore.google.com/detail/tabhand/gcpbhianocgipfljeephofdmbpahkmei/reviews" target="_blank" rel="noopener" aria-label="Rate Tabhand 2 stars" title="2 stars"><svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.2l2.7 5.6 6.1.8-4.5 4.2 1.1 6.1L12 17l-5.4 2.9 1.1-6.1L3.2 9.6l6.1-.8z"/></svg></a>
+        <a class="star" href="https://chromewebstore.google.com/detail/tabhand/gcpbhianocgipfljeephofdmbpahkmei/reviews" target="_blank" rel="noopener" aria-label="Rate Tabhand 3 stars" title="3 stars"><svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.2l2.7 5.6 6.1.8-4.5 4.2 1.1 6.1L12 17l-5.4 2.9 1.1-6.1L3.2 9.6l6.1-.8z"/></svg></a>
+        <a class="star" href="https://chromewebstore.google.com/detail/tabhand/gcpbhianocgipfljeephofdmbpahkmei/reviews" target="_blank" rel="noopener" aria-label="Rate Tabhand 4 stars" title="4 stars"><svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.2l2.7 5.6 6.1.8-4.5 4.2 1.1 6.1L12 17l-5.4 2.9 1.1-6.1L3.2 9.6l6.1-.8z"/></svg></a>
+        <a class="star" href="https://chromewebstore.google.com/detail/tabhand/gcpbhianocgipfljeephofdmbpahkmei/reviews" target="_blank" rel="noopener" aria-label="Rate Tabhand 5 stars" title="5 stars"><svg width="16" height="16" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.2l2.7 5.6 6.1.8-4.5 4.2 1.1 6.1L12 17l-5.4 2.9 1.1-6.1L3.2 9.6l6.1-.8z"/></svg></a>
+      </span>
+      <button class="review-dismiss" id="review-dismiss" type="button" title="Don’t show this again" aria-label="Dismiss">×</button>
     </aside>
 
     <script type="module" src="panel.js"></script>

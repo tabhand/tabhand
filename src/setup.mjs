@@ -10,7 +10,7 @@ import readline from 'node:readline/promises';
 import { BridgeClient } from './bridge-client.mjs';
 import { HARNESSES, addTo, harnessStatus, removeFrom } from './harnesses.mjs';
 import { fromCheckout, install, status, uninstall } from './install.mjs';
-import { STORE_EXTENSION_ID, STORE_URL, WINDOWS, installDir, installedExtensionDir, launcherPath, nativeHostDirs } from './paths.mjs';
+import { STORE_EXTENSION_ID, STORE_URL, WINDOWS, appPath, installDir, installedExtensionDir, launcherPath, nativeHostDirs } from './paths.mjs';
 import * as windows from './windows.mjs';
 import { VERSION } from './version.mjs';
 import { compareVersions } from '../extension/versions.js';
@@ -445,6 +445,43 @@ Already added it? Then it connects on its own in a moment.`);
   }
 }
 
+/** The version of the extension copy Tabhand last installed, or null when there is none to read. */
+function installedVersion() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(installedExtensionDir(), 'manifest.json'), 'utf8')).version ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `tabhand update`: puts this version of the helper in place of the installed one and registers it
+ * with the browsers, and nothing else. No questions, no waiting for a browser, and agent settings
+ * stay as they are, since they all start Tabhand through the same launcher. Resolves to
+ * { installed: false } when there's nothing to update.
+ */
+export async function update({ browser: browserGiven, log = console.log } = {}) {
+  if (!fs.existsSync(appPath()) && !fs.existsSync(launcherPath())) {
+    log("Tabhand isn't installed yet. Run `npx tabhand@latest setup` to set it up.");
+    return { installed: false };
+  }
+  const from = installedVersion();
+  const browser = browserGiven ?? 'chrome';
+  const others = browserGiven ? [] : otherBrowsers();
+  await install({ browser: [browser, ...others] });
+  log(from === VERSION ? `✓ Tabhand helper is up to date (${VERSION})` : from ? `✓ Updated Tabhand helper from ${from} to ${VERSION}` : `✓ Updated Tabhand helper to ${VERSION}`);
+
+  // A browser that's connected right now is still running the old helper, and a copy of the
+  // extension loaded by hand still has the old files. Reloading the extension restarts both.
+  let extension = (await status()).connected ? await extensionInfo() : null;
+  if (extension && (!extension.known || extension.bridgeVersion !== VERSION || (!extension.store && extension.version !== VERSION))) {
+    extension = (await reloadExtension()) ?? extension;
+  }
+  if (extension) adviseOnCopies(extension, log);
+  log('Restart any open agent sessions to pick up the new version.');
+  return { installed: true, from, to: VERSION };
+}
+
 export async function report({ log = console.log } = {}) {
   const state = await status();
   const extension = state.connected ? await extensionInfo() : null;
@@ -453,9 +490,9 @@ export async function report({ log = console.log } = {}) {
   log(state.registered.length ? `✓ Bridge registered with ${listNames(state.registered.map(browserName))}` : '✗ Bridge not registered with any browser');
   if (extension) {
     const stale = extension.known && !extension.store && extension.version !== VERSION;
-    log(`✓ Chrome extension connected (${describe(extension)}${stale ? `; run \`tabhand setup\` to update it to ${VERSION}` : ''})`);
+    log(`✓ Chrome extension connected (${describe(extension)}${stale ? `; run \`npx tabhand@latest update\` to update it to ${VERSION}` : ''})`);
     if (extension.known && compareVersions(extension.version, VERSION) > 0) {
-      log(`! Chrome has Tabhand ${extension.version} and this MCP server is ${VERSION}. Run \`npx tabhand@latest setup\` in a terminal, then restart your agents.`);
+      log(`! Chrome has Tabhand ${extension.version} and this MCP server is ${VERSION}. Run \`npx tabhand@latest update\` in a terminal, then restart your agents.`);
     }
     adviseOnCopies(extension, log);
   } else {

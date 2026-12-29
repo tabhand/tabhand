@@ -22,6 +22,12 @@ const check = (name, ok, detail = '') => {
 check('connected line names one agent', connectedLine(['Claude Code']) === '✓ Extension connected — ready in Claude Code', connectedLine(['Claude Code']));
 check('connected line names two agents', connectedLine(['Claude Code', 'Codex']) === '✓ Extension connected — ready in Claude Code and Codex', connectedLine(['Claude Code', 'Codex']));
 check('connected line names three agents', connectedLine(['Claude Code', 'Codex', 'Cursor']) === '✓ Extension connected — ready in Claude Code, Codex and Cursor');
+{
+  const many = connectedLine(['Claude Code', 'Codex', 'OpenCode', 'Cursor', 'Copilot CLI', 'Amp', 'Factory Droid', 'Gemini CLI', 'Zed', 'Cline']);
+  check('connected line sums up more than three agents', many === '✓ Extension connected — ready in Claude Code, Codex, OpenCode and 7 more', many);
+  const four = connectedLine(['Claude Code', 'Codex', 'Cursor', 'Zed']);
+  check('connected line counts one more agent', four === '✓ Extension connected — ready in Claude Code, Codex, Cursor and 1 more', four);
+}
 check('connected line copes with no agent added', /^✓ Extension connected — ready in your agents/.test(connectedLine([])), connectedLine([]));
 check('next step gives the Chrome Web Store address', nextStepLine().includes(STORE_URL) && nextStepLine().includes('tabhand status'), nextStepLine());
 check('next step says when it stopped waiting', nextStepLine('timeout').includes('stopped waiting') && !nextStepLine('enter').includes('stopped waiting'));

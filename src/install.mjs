@@ -69,7 +69,7 @@ async function installCopy() {
     launcherPath(),
     [
       '#!/bin/sh',
-      '# Starts Tabhand. Written by `tabhand setup`; run that again to update it.',
+      '# Starts Tabhand. Written by `tabhand setup`; run `tabhand update` to update it.',
       'unset NODE_OPTIONS NODE_PATH',
       `export TABHAND_HOME=${quote(installDir())} TABHAND_DATA_DIR=${quote(dataDir())}`,
       `node=${quote(process.execPath)}`,

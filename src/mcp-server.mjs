@@ -46,7 +46,7 @@ const newerExtension = (what) =>
   `${what} needs Tabhand ${VERSION} in Chrome, and Chrome has an older one. Chrome updates it from the Chrome Web Store on its own within a day; the user can update it now at chrome://extensions (Developer mode, then Update).`;
 /** Chrome newer than this MCP server: an npx install from before the extension (GitHub issue #4). */
 const newerChrome = (extensionVersion) =>
-  `Chrome has Tabhand ${extensionVersion} and this MCP server is ${VERSION}. Ask the user to run npx tabhand@latest setup and restart the agent.`;
+  `Chrome has Tabhand ${extensionVersion} and this MCP server is ${VERSION}. Ask the user to run npx tabhand@latest update and restart the agent.`;
 const navigatedNote = (result) =>
   (result.chose ? `\nChose "${result.chose}" in the dropdown.` : '') +
   (result.notes?.length ? `\n${result.notes.join('\n')}` : '') +

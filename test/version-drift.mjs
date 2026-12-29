@@ -1,5 +1,5 @@
 // GitHub issue #4: the extension updates itself from the Chrome Web Store, while the npm side (the
-// MCP server and the helper) only changes with `npx tabhand@latest setup`. A server from 0.11 ran
+// MCP server and the helper) only changes with `npx tabhand@latest update`. A server from 0.11 ran
 // against an extension from 0.15 for three weeks and said nothing while 105 of 110 tabs timed out.
 //
 // Part A is the extension catching an old helper: the panel says so, the toolbar badge shows "!",
@@ -30,7 +30,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const EXTENSION_ID = 'hbfnkakpdogiidhdmhhcifeegekkoaep';
 const NEWER = '9.0.0';
 const OLDER = '0.9.0';
-const drift = (extension) => `Chrome has Tabhand ${extension} and this MCP server is ${VERSION}. Ask the user to run npx tabhand@latest setup and restart the agent.`;
+const drift = (extension) => `Chrome has Tabhand ${extension} and this MCP server is ${VERSION}. Ask the user to run npx tabhand@latest update and restart the agent.`;
 
 const results = [];
 const check = (name, ok, detail = '') => {
@@ -141,7 +141,7 @@ check('an older helper is old', helperOutdated(OLDER, '0.15.0'));
 check('a matching helper is not', !helperOutdated('0.15.0', '0.15.0'));
 check('a newer helper is not', !helperOutdated('0.16.0', '0.15.0'));
 check('a helper that has not connected yet is not old', !helperOutdated(null, '0.15.0'));
-check('the note names the extension and the command', oldHelperNote(VERSION).includes(`(${VERSION})`) && oldHelperNote(VERSION).includes('npx tabhand@latest setup'));
+check('the note names the extension and the command', oldHelperNote(VERSION).includes(`(${VERSION})`) && oldHelperNote(VERSION).includes('npx tabhand@latest update'));
 
 const procs = [];
 const temps = [];
@@ -221,7 +221,7 @@ try {
     });
     return stdout;
   };
-  const driftStatus = `Chrome has Tabhand ${NEWER} and this MCP server is ${VERSION}. Run \`npx tabhand@latest setup\` in a terminal, then restart your agents.`;
+  const driftStatus = `Chrome has Tabhand ${NEWER} and this MCP server is ${VERSION}. Run \`npx tabhand@latest update\` in a terminal, then restart your agents.`;
   let said = await status();
   check('tabhand status says the versions too', said.includes(driftStatus), said.split('\n').find((line) => line.includes('Chrome has Tabhand')) ?? '(none)');
   extensionVersion = VERSION;
@@ -254,9 +254,9 @@ try {
     const tooltip = await browserCdp.tooltip();
     if (scenario.outdated) {
       check(`with ${scenario.name}, the panel says the helper is older`, seen.state === 'outdated' && /Your helper is older/.test(seen.headline) && new RegExp(`older than the extension \\(${VERSION.replaceAll('.', '\\.')}\\)`).test(seen.lede), JSON.stringify(seen));
-      check('and offers the update command with a copy button', seen.commandShown && seen.command === 'npx tabhand@latest setup', JSON.stringify(seen));
+      check('and offers the update command with a copy button', seen.commandShown && seen.command === 'npx tabhand@latest update', JSON.stringify(seen));
       check('and the badge shows "!"', badge === '!', badge);
-      check('and the tooltip says how to update', /npx tabhand@latest setup/.test(tooltip), tooltip);
+      check('and the tooltip says how to update', /npx tabhand@latest update/.test(tooltip), tooltip);
       check('pausing still shows OFF, not "!"', await panel.click('toggle').then(() => until(() => browserCdp.badge().then((text) => text === 'OFF'))), await browserCdp.badge());
       await panel.click('toggle');
       await until(() => browserCdp.badge().then((text) => text === '!'));
